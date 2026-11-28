@@ -4,13 +4,14 @@ import json
 import socket
 import sys
 from pathlib import Path
+from uuid import uuid4
 
 from mcp.client import Client
 
-from agent import call_tool, run_cli
+from agent import call_tool, iter_messages, run_cli
+from storage import DEFAULT_DB_PATH
 
 ROOT = Path(__file__).resolve().parent
-CHANNEL = "ke-hoach"
 ROLES = (
     (
         "writer", "gemma3:4b", "user",
@@ -59,10 +60,12 @@ async def wait_until_listening(server: asyncio.subprocess.Process, port: int) ->
     raise RuntimeError(f"MCP server did not start on port {port}.")
 
 
-async def run_agent(port: int, name: str, model: str, after: str, instruction: str) -> None:
+async def run_agent(
+    port: int, channel: str, name: str, model: str, after: str, instruction: str
+) -> None:
     process = await asyncio.create_subprocess_exec(
         sys.executable, str(ROOT / "agent.py"), "--mcp-port", str(port),
-        "run", CHANNEL, name, "--model", model, "--instruction", instruction, "--after", after,
+        "run", channel, name, "--model", model, "--instruction", instruction, "--after", after,
     )
     try:
         status = await process.wait()
@@ -72,8 +75,11 @@ async def run_agent(port: int, name: str, model: str, after: str, instruction: s
         raise RuntimeError(f"Agent {name} exited with status {status}.")
 
 
-async def run_workflow(task: str, port: int) -> None:
+async def run_workflow(task: str, port: int, db_path: Path) -> None:
+    channel = f"ke-hoach-{uuid4().hex[:12]}"
     with socket.socket() as probe:
+        # Match the HTTP server's socket behavior when a previous run left TIME_WAIT entries.
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             probe.bind(("127.0.0.1", port))
         except OSError as error:
@@ -81,20 +87,22 @@ async def run_workflow(task: str, port: int) -> None:
 
     server = await asyncio.create_subprocess_exec(
         sys.executable, str(ROOT / "server.py"), "--http", "--port", str(port),
+        "--db", str(db_path),
         stdout=asyncio.subprocess.DEVNULL,
     )
     try:
         await wait_until_listening(server, port)
+        print(f"Kênh workflow: {channel}", flush=True)
         async with Client(f"http://127.0.0.1:{port}/mcp", read_timeout_seconds=10) as client:
             async with asyncio.TaskGroup() as workers:
                 for role in ROLES:
-                    workers.create_task(run_agent(port, *role))
+                    workers.create_task(run_agent(port, channel, *role))
 
                 await call_tool(client, "post_message", {
-                    "channel": CHANNEL, "sender": "user", "text": task,
+                    "channel": channel, "sender": "user", "text": task,
                 })
 
-            history = await call_tool(client, "read_messages", {"channel": CHANNEL})
+            history = [message async for message in iter_messages(client, channel)]
             print("\nLịch sử qua MCP")
             print(json.dumps(history, ensure_ascii=False, indent=2))
     finally:
@@ -105,10 +113,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run the local MCP workflow end to end.")
     parser.add_argument("task", help="Task brief shared with all agents.")
     parser.add_argument("--port", type=int, default=8766, help="Port for the workflow's MCP server.")
+    parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="SQLite history file.")
     args = parser.parse_args()
     if not args.task.strip():
         parser.error("task must be non-empty")
     if not 1 <= args.port <= 65535:
         parser.error("port must be between 1 and 65535")
 
-    run_cli(run_workflow(args.task, args.port), parser)
+    run_cli(run_workflow(args.task, args.port, args.db), parser)

@@ -10,6 +10,14 @@ Cần Python 3.11 trở lên và [uv](https://docs.astral.sh/uv/getting-started/
 uv sync --locked
 ```
 
+## Kiểm thử
+
+```sh
+uv run --locked python -m unittest discover -s tests -v
+```
+
+Các test mở server thật qua `stdio` với file SQLite tạm. Chúng kiểm tra schema và kết quả tool, lỗi đầu vào, ghi đồng thời, lịch sử sau khi khởi động lại, và cách agent đọc theo trang.
+
 ## Gọi tool qua stdio
 
 ```sh
@@ -26,7 +34,7 @@ Cần [Ollama](https://docs.ollama.com/) đang chạy và có các model `gemma3
 uv run --locked workflow.py "Lập kế hoạch cho một CLI quản lý việc cá nhân chạy offline"
 ```
 
-[workflow.py](workflow.py) mở một MCP server riêng ở `127.0.0.1:8766`, khởi động ba tiến trình agent và đăng yêu cầu vào kênh `ke-hoach`. Mỗi agent tự gọi `read_messages` định kỳ tới khi thấy tin của người gửi mà nó đang chờ. Thứ tự phản hồi là `user → writer → reviewer → tester`. Mỗi agent đăng một phản hồi rồi thoát. Sau cùng workflow đọc, in lịch sử qua MCP và tắt server. Dùng `--port` nếu cổng mặc định đang được dùng.
+[workflow.py](workflow.py) mở một MCP server ở `127.0.0.1:8766` và tạo một kênh `ke-hoach-<id>` cho lần chạy. Ba agent tự đọc tin mới qua MCP và phản hồi theo thứ tự `user → writer → reviewer → tester`. Workflow in tên kênh, in lịch sử và tắt server. Dùng `--port` nếu cổng mặc định đang được dùng.
 
 ## Chạy từng agent
 
@@ -53,6 +61,19 @@ uv run --locked agent.py history ke-hoach
 
 Mỗi lệnh `run` khởi động một agent, nhận tên kênh và tên người gửi. `--model` chọn model Ollama đã cài. `--instruction` mô tả vai trò cho lượt chạy. `history` đọc tin nhắn mà không gọi Ollama.
 
+## Lịch sử và phân trang
+
+Server và workflow mặc định dùng file `.build-mcp/history.sqlite3` trong thư mục dự án. Cả hai lệnh nhận `--db PATH` để chọn file khác. SQLite giữ lịch sử khi server tắt, và thư mục dữ liệu mặc định được Git bỏ qua.
+
+Mở lại server bằng `uv run --locked server.py --http`, rồi thay `ke-hoach-<id>` bằng tên kênh workflow đã in:
+
+```sh
+uv run --locked agent.py history 'ke-hoach-<id>' --after-position 0 --limit 2
+uv run --locked agent.py history 'ke-hoach-<id>' --after-position 2 --limit 2
+```
+
+`post_message` trả về vị trí của tin trong kênh, bắt đầu từ 1. Tool `read_messages(channel, after=0, limit=None)` đọc các tin có vị trí **lớn hơn** `after`, theo thứ tự đăng. `limit` nhận giá trị từ 1 đến 100 khi đọc một trang. Lệnh `history` bỏ `--limit` sẽ tự ghép các trang.
+
 ## Kiến trúc
 
 ```text
@@ -63,9 +84,7 @@ tester   ─┘
 Mỗi agent ── POST /api/chat ── Ollama
 ```
 
-[agent.py](agent.py) đọc lịch sử kênh qua endpoint MCP trên localhost, đưa lịch sử vào prompt và gọi Ollama tại `127.0.0.1:11434`. Sau đó agent đăng phản hồi vào cùng kênh. Mỗi lượt đọc những tin đã đăng tại thời điểm gọi `read_messages` và gửi lịch sử vào cửa sổ ngữ cảnh 4.096 token của model.
-
-MCP server lưu lịch sử theo tên kênh trong RAM. Khởi động lại server sẽ xóa lịch sử. [Kiến trúc MCP](https://modelcontextprotocol.io/docs/learn/architecture) · [Ollama Chat API](https://docs.ollama.com/api/chat)
+Trong mỗi lượt chạy model, [agent.py](agent.py) đọc tối đa 20 tin mỗi yêu cầu MCP. Khi chờ một người gửi, agent tiếp tục từ vị trí cuối đã đọc. Agent đưa tối đa 20 tin vào prompt, giữ lại tin kích hoạt lượt nếu tin đó đã ra khỏi cửa sổ gần nhất. Agent gọi Ollama tại `127.0.0.1:11434` rồi đăng phản hồi vào cùng kênh. Giới hạn 20 tính theo số tin, còn cửa sổ ngữ cảnh của model là 4.096 token. [Kiến trúc MCP](https://modelcontextprotocol.io/docs/learn/architecture) · [Ollama Chat API](https://docs.ollama.com/api/chat)
 
 ## Giấy phép
 

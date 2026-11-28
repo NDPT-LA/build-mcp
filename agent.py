@@ -1,11 +1,17 @@
 import argparse
 import asyncio
 import json
+from collections import deque
+from collections.abc import AsyncIterator
 from contextlib import closing
 from http.client import HTTPConnection
 
 from mcp.client import Client
 from mcp.shared.exceptions import MCPError
+
+PAGE_SIZE = 20
+CONTEXT_MESSAGES = 20
+
 
 def generate_reply(model: str, instruction: str, history: list[dict[str, str]]) -> str:
     prompt = "Lịch sử kênh (JSON):\n" + json.dumps(history, ensure_ascii=False)
@@ -43,38 +49,85 @@ def generate_reply(model: str, instruction: str, history: list[dict[str, str]]) 
     return reply
 
 
-async def call_tool(client: Client, name: str, arguments: dict[str, str]):
+async def call_tool(client: Client, name: str, arguments: dict[str, str | int]):
     result = await client.call_tool(name, arguments)
     if result.is_error or result.structured_content is None:
         raise RuntimeError(f"{name}: {result.model_dump_json(by_alias=True)}")
     return result.structured_content["result"]
 
 
-async def read_history(client: Client, channel: str, after: str | None):
+async def read_message_page(client: Client, channel: str, after: int, limit: int):
+    return await call_tool(
+        client, "read_messages", {"channel": channel, "after": after, "limit": limit}
+    )
+
+
+async def iter_messages(
+    client: Client, channel: str, *, after: int = 0
+) -> AsyncIterator[dict[str, str]]:
+    while True:
+        messages = await read_message_page(client, channel, after, PAGE_SIZE)
+        for message in messages:
+            yield message
+        if len(messages) < PAGE_SIZE:
+            return
+        # Message positions are contiguous within a channel.
+        after += len(messages)
+
+
+async def read_history(
+    client: Client, channel: str, wait_for_sender: str | None
+) -> tuple[list[dict[str, str]], int]:
+    position = 0
+    recent: deque[dict[str, str]] = deque(maxlen=CONTEXT_MESSAGES)
+    trigger = None
+
     try:
         async with asyncio.timeout(270):
             while True:
-                history = await call_tool(client, "read_messages", {"channel": channel})
-                if after is None or any(message["sender"] == after for message in history):
-                    return history
+                async for message in iter_messages(client, channel, after=position):
+                    position += 1
+                    recent.append(message)
+                    if message["sender"] == wait_for_sender:
+                        trigger = message
+
+                if wait_for_sender is None or trigger is not None:
+                    # Keep the message that triggered this turn even if newer ones displaced it.
+                    if trigger is not None and all(message is not trigger for message in recent):
+                        recent[0] = trigger
+                    return list(recent), position
+
                 await asyncio.sleep(1)
     except TimeoutError as error:
-        raise RuntimeError(f"Hết thời gian đọc #{channel} (chờ tin từ {after}).") from error
+        raise RuntimeError(f"Hết thời gian đọc #{channel} (chờ tin từ {wait_for_sender}).") from error
 
 
 async def main(args: argparse.Namespace) -> None:
-    if args.after is not None:
-        print(f"[{args.name}] Đang chờ tin từ {args.after} trong #{args.channel}.", flush=True)
-
     url = f"http://127.0.0.1:{args.mcp_port}/mcp"
     async with Client(url, read_timeout_seconds=10) as client:
-        history = await read_history(client, args.channel, args.after)
-
         if args.command == "history":
+            if args.limit is None:
+                history = [
+                    message async for message in iter_messages(
+                        client, args.channel, after=args.after_position
+                    )
+                ]
+            else:
+                history = await read_message_page(
+                    client, args.channel, args.after_position, args.limit
+                )
             print(json.dumps(history, ensure_ascii=False, indent=2))
             return
 
-        print(f"[{args.name}] Đã đọc {len(history)} tin nhắn từ #{args.channel}.", flush=True)
+        if args.after is not None:
+            print(f"[{args.name}] Đang chờ tin từ {args.after} trong #{args.channel}.", flush=True)
+
+        history, count = await read_history(client, args.channel, args.after)
+        print(
+            f"[{args.name}] Đã đọc {count} tin nhắn từ #{args.channel}, "
+            f"đưa {len(history)} tin vào prompt.",
+            flush=True,
+        )
         reply = await asyncio.to_thread(generate_reply, args.model, args.instruction, history)
         position = await call_tool(
             client, "post_message", {"channel": args.channel, "sender": args.name, "text": reply}
@@ -108,6 +161,7 @@ if __name__ == "__main__":
     run.add_argument("--after", help="Wait for a message from this sender before replying.")
     history = commands.add_parser("history", help="Read the channel without invoking a model.")
     history.add_argument("channel")
-    history.set_defaults(after=None)
+    history.add_argument("--after-position", type=int, default=0)
+    history.add_argument("--limit", type=int, help="Read one page of 1–100 messages.")
 
     run_cli(main(parser.parse_args()), parser)
