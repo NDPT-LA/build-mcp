@@ -1,14 +1,20 @@
 import asyncio
+import json
+import socket
 import sys
 import unittest
+from contextlib import asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from mcp.client import Client
 from mcp.client.stdio import StdioServerParameters
+from mcp.client.subscriptions import ResourceUpdated, SubscriptionLost
 
 from agent import CONTEXT_MESSAGES, PAGE_SIZE, read_history, read_message_page
+from channel_resource import channel_uri
+from workflow import stop, wait_until_listening
 
 SERVER = Path(__file__).resolve().parents[1] / "server.py"
 
@@ -24,6 +30,23 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
             ),
             read_timeout_seconds=10,
         )
+
+    @asynccontextmanager
+    async def http_server(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, str(SERVER), "--db", str(self.db_path), "--http", "--port", str(port),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            await wait_until_listening(process, port)
+            yield f"http://127.0.0.1:{port}/mcp"
+        finally:
+            await stop(process)
 
     async def call(self, client, name, **arguments):
         result = await client.call_tool(name, arguments)
@@ -143,8 +166,34 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(recent[0], {"sender": "writer", "text": "1"})
             self.assertEqual(recent[-1]["text"], str(total))
 
-    async def test_waiting_agent_only_requests_new_messages(self):
-        async with self.connect() as reader, self.connect() as writer:
+    async def test_resource_notification_follows_committed_write(self):
+        channel = "Nhóm A / B"
+        uri = channel_uri(channel)
+        async with self.http_server() as url, Client(url) as reader, Client(url) as writer:
+            async with reader.listen(resource_subscriptions=[uri]) as subscription:
+                self.assertEqual(subscription.honored.resource_subscriptions, [uri])
+                initial = await reader.read_resource(uri)
+                self.assertEqual(
+                    json.loads(initial.contents[0].text), {"channel": channel, "last_position": 0}
+                )
+
+                async def check_update():
+                    notice = await anext(subscription)
+                    self.assertEqual(notice, ResourceUpdated(uri=uri))
+                    updated = await reader.read_resource(uri)
+                    self.assertEqual(
+                        json.loads(updated.contents[0].text),
+                        {"channel": channel, "last_position": 1},
+                    )
+
+                async with asyncio.timeout(5):
+                    await asyncio.gather(
+                        check_update(),
+                        self.call(writer, "post_message", channel=channel, sender="writer", text="Reply"),
+                    )
+
+    async def test_waiting_agent_reads_only_after_its_channel_updates(self):
+        async with self.http_server() as url, Client(url) as reader, Client(url) as writer:
             await self.call(writer, "post_message", channel="alpha", sender="user", text="Brief")
             first_page_read = asyncio.Event()
 
@@ -153,18 +202,78 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 first_page_read.set()
                 return page
 
-            async def reply_after_first_page():
+            async def publish_after_idle_period():
                 await first_page_read.wait()
+                await self.call(writer, "post_message", channel="beta", sender="writer", text="Other")
+                await asyncio.sleep(1.2)
+                self.assertEqual(read_page.await_count, 1)
                 await self.call(writer, "post_message", channel="alpha", sender="writer", text="Reply")
 
             with patch("agent.read_message_page", side_effect=record_page) as read_page:
-                async with asyncio.timeout(5):
+                async with asyncio.timeout(6):
                     (recent, count), _ = await asyncio.gather(
-                        read_history(reader, "alpha", "writer"), reply_after_first_page()
+                        read_history(reader, "alpha", "writer"), publish_after_idle_period()
                     )
 
-            self.assertGreaterEqual(len(read_page.await_args_list), 2)
-            self.assertEqual(read_page.await_args_list[0].args[2], 0)
-            self.assertTrue(all(call.args[2] == 1 for call in read_page.await_args_list[1:]))
+            self.assertEqual([call.args[2] for call in read_page.await_args_list], [0, 1])
             self.assertEqual(count, 2)
             self.assertEqual([message["text"] for message in recent], ["Brief", "Reply"])
+
+    async def test_agent_refetches_after_losing_its_subscription(self):
+        class DroppedStream:
+            def __init__(self, honored):
+                self.honored = honored
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                raise SubscriptionLost("Simulated connection drop")
+
+        async with self.http_server() as url, Client(url) as reader, Client(url) as writer:
+            await self.call(writer, "post_message", channel="alpha", sender="user", text="Brief")
+            real_listen = reader.listen
+            attempts = 0
+
+            @asynccontextmanager
+            async def interrupt_first_stream(**kwargs):
+                nonlocal attempts
+                attempts += 1
+                if attempts == 2:
+                    await self.call(
+                        writer, "post_message", channel="alpha", sender="writer", text="Missed event"
+                    )
+                async with real_listen(**kwargs) as stream:
+                    yield DroppedStream(stream.honored) if attempts == 1 else stream
+
+            with (
+                patch.object(reader, "listen", side_effect=interrupt_first_stream),
+                patch("agent.read_message_page", wraps=read_message_page) as read_page,
+            ):
+                async with asyncio.timeout(6):
+                    recent, count = await read_history(reader, "alpha", "writer")
+
+            self.assertEqual(attempts, 2)
+            self.assertEqual([call.args[2] for call in read_page.await_args_list], [0, 1])
+            self.assertEqual(count, 2)
+            self.assertEqual([message["text"] for message in recent], ["Brief", "Missed event"])
+
+    async def test_agent_receives_message_posted_during_initial_read(self):
+        async with self.http_server() as url, Client(url) as reader, Client(url) as writer:
+            await self.call(writer, "post_message", channel="alpha", sender="user", text="Brief")
+
+            async def post_during_snapshot(client, channel, after, limit):
+                page = await read_message_page(client, channel, after, limit)
+                if after == 0:
+                    await self.call(
+                        writer, "post_message", channel=channel, sender="writer", text="During read"
+                    )
+                return page
+
+            with patch("agent.read_message_page", side_effect=post_during_snapshot) as read_page:
+                async with asyncio.timeout(5):
+                    recent, count = await read_history(reader, "alpha", "writer")
+
+            self.assertEqual([call.args[2] for call in read_page.await_args_list], [0, 1])
+            self.assertEqual(count, 2)
+            self.assertEqual([message["text"] for message in recent], ["Brief", "During read"])

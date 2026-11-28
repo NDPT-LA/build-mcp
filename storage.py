@@ -55,3 +55,10 @@ class MessageStore:
                 (channel, after, -1 if limit is None else limit),
             )
             return [Message(sender, text) for sender, text in rows]
+
+    def last_position(self, channel: str) -> int:
+        with closing(sqlite3.connect(self.db_path)) as db:
+            return db.execute(
+                "SELECT COALESCE(MAX(position), 0) FROM messages WHERE channel = ?",
+                (channel,),
+            ).fetchone()[0]

@@ -16,7 +16,7 @@ uv sync --locked
 uv run --locked python -m unittest discover -s tests -v
 ```
 
-Các test mở server thật qua `stdio` với file SQLite tạm. Chúng kiểm tra schema và kết quả tool, lỗi đầu vào, ghi đồng thời, lịch sử sau khi khởi động lại, và cách agent đọc theo trang.
+Các test mở server thật qua `stdio` và Streamable HTTP với file SQLite tạm. Chúng kiểm tra hợp đồng tool, lịch sử sau khi khởi động lại, ghi đồng thời, phân trang và thông báo theo từng kênh.
 
 ## Gọi tool qua stdio
 
@@ -34,7 +34,7 @@ Cần [Ollama](https://docs.ollama.com/) đang chạy và có các model `gemma3
 uv run --locked workflow.py "Lập kế hoạch cho một CLI quản lý việc cá nhân chạy offline"
 ```
 
-[workflow.py](workflow.py) mở một MCP server ở `127.0.0.1:8766` và tạo một kênh `ke-hoach-<id>` cho lần chạy. Ba agent tự đọc tin mới qua MCP và phản hồi theo thứ tự `user → writer → reviewer → tester`. Workflow in tên kênh, in lịch sử và tắt server. Dùng `--port` nếu cổng mặc định đang được dùng.
+[workflow.py](workflow.py) mở một MCP server ở `127.0.0.1:8766` và tạo một kênh `ke-hoach-<id>` cho lần chạy. Ba agent đăng ký nhận thông báo tin mới qua MCP và phản hồi theo thứ tự `user → writer → reviewer → tester`. Workflow in tên kênh, in lịch sử và tắt server. Dùng `--port` nếu cổng mặc định đang được dùng.
 
 ## Chạy từng agent
 
@@ -73,6 +73,12 @@ uv run --locked agent.py history 'ke-hoach-<id>' --after-position 2 --limit 2
 ```
 
 `post_message` trả về vị trí của tin trong kênh, bắt đầu từ 1. Tool `read_messages(channel, after=0, limit=None)` đọc các tin có vị trí **lớn hơn** `after`, theo thứ tự đăng. `limit` nhận giá trị từ 1 đến 100 khi đọc một trang. Lệnh `history` bỏ `--limit` sẽ tự ghép các trang.
+
+## Thông báo tin mới
+
+Agent dùng `subscriptions/listen` của MCP `2026-07-28` để theo dõi resource của kênh. Server lưu tin vào SQLite rồi gửi `notifications/resources/updated` mang URI của kênh. Agent đọc phần lịch sử mới qua `read_messages`, từ vị trí cuối đã đọc.
+
+Agent đợi server xác nhận đăng ký trước khi đọc trang đầu. Nếu luồng thông báo kết thúc hoặc bị ngắt, agent đăng ký lại và đọc bù từ SQLite. Các agent tham gia một luồng cần đăng và nhận tin qua cùng tiến trình MCP server vì SDK phát thông báo trong tiến trình đó. [MCP Python SDK Subscriptions](https://py.sdk.modelcontextprotocol.io/client/subscriptions/)
 
 ## Kiến trúc
 

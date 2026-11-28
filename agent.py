@@ -3,11 +3,14 @@ import asyncio
 import json
 from collections import deque
 from collections.abc import AsyncIterator
-from contextlib import closing
+from contextlib import aclosing, closing
 from http.client import HTTPConnection
 
 from mcp.client import Client
+from mcp.client.subscriptions import ResourceUpdated, SubscriptionLost
 from mcp.shared.exceptions import MCPError
+
+from channel_resource import channel_uri
 
 PAGE_SIZE = 20
 CONTEXT_MESSAGES = 20
@@ -75,6 +78,31 @@ async def iter_messages(
         after += len(messages)
 
 
+async def history_updates(
+    client: Client, channel: str, *, subscribe: bool
+) -> AsyncIterator[None]:
+    if not subscribe:
+        yield
+        return
+
+    uri = channel_uri(channel)
+    while True:
+        try:
+            async with client.listen(resource_subscriptions=[uri]) as subscription:
+                if uri not in (subscription.honored.resource_subscriptions or ()):
+                    raise RuntimeError(f"MCP server did not subscribe to #{channel}.")
+
+                # Read SQLite after the stream is acknowledged, including on reconnect.
+                yield
+                async for event in subscription:
+                    if isinstance(event, ResourceUpdated) and event.uri == uri:
+                        yield
+        except SubscriptionLost:
+            pass
+        # Reconnect after a dropped or gracefully closed stream.
+        await asyncio.sleep(1)
+
+
 async def read_history(
     client: Client, channel: str, wait_for_sender: str | None
 ) -> tuple[list[dict[str, str]], int]:
@@ -83,8 +111,10 @@ async def read_history(
     trigger = None
 
     try:
-        async with asyncio.timeout(270):
-            while True:
+        async with asyncio.timeout(270), aclosing(
+            history_updates(client, channel, subscribe=wait_for_sender is not None)
+        ) as updates:
+            async for _ in updates:
                 async for message in iter_messages(client, channel, after=position):
                     position += 1
                     recent.append(message)
@@ -96,8 +126,6 @@ async def read_history(
                     if trigger is not None and all(message is not trigger for message in recent):
                         recent[0] = trigger
                     return list(recent), position
-
-                await asyncio.sleep(1)
     except TimeoutError as error:
         raise RuntimeError(f"Hết thời gian đọc #{channel} (chờ tin từ {wait_for_sender}).") from error
 

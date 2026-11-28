@@ -1,10 +1,13 @@
 import argparse
 import asyncio
+import json
 from pathlib import Path
 
-from mcp.server import MCPServer
+from anyio import CancelScope, to_thread
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
+from channel_resource import CHANNEL_RESOURCE, channel_uri
 from storage import DEFAULT_DB_PATH, Message, MessageStore
 
 
@@ -16,13 +19,24 @@ def create_server(store: MessageStore) -> MCPServer:
         """Count groups of characters separated by whitespace."""
         return len(text.split())
 
+    @mcp.resource(CHANNEL_RESOURCE, mime_type="application/json")
+    async def channel_status(key: str) -> str:
+        """The last posted position in a channel, or zero for an empty channel."""
+        channel = bytes.fromhex(key).decode("utf-8")
+        position = await asyncio.to_thread(store.last_position, channel)
+        return json.dumps({"channel": channel, "last_position": position})
+
     @mcp.tool()
-    async def post_message(channel: str, sender: str, text: str) -> int:
+    async def post_message(channel: str, sender: str, text: str, ctx: Context) -> int:
         """Append a message to a shared channel and return its position, starting at 1."""
         if not all(value.strip() for value in (channel, sender, text)):
             raise ToolError("Channel, sender, and message text must be non-empty.")
 
-        return await asyncio.to_thread(store.append, channel, sender, text)
+        # Once the write starts, let it commit and publish even if the caller disconnects.
+        with CancelScope(shield=True):
+            position = await to_thread.run_sync(store.append, channel, sender, text)
+            await ctx.notify_resource_updated(channel_uri(channel))
+        return position
 
     @mcp.tool()
     async def read_messages(
