@@ -5,6 +5,7 @@ x-postgres-dsn: &postgres-dsn postgresql://build_mcp:local-demo-password@postgre
 x-mcp: &mcp
   image: build-mcp:local
   build: .
+  restart: unless-stopped
   environment:
     BUILD_MCP_POSTGRES_DSN: *postgres-dsn
     BUILD_MCP_REDIS_URL: redis://redis:6379/0
@@ -44,6 +45,7 @@ x-workflow: &workflow
 services:
   postgres:
     image: postgres:16-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_DB: build_mcp
       POSTGRES_USER: build_mcp
@@ -58,6 +60,7 @@ services:
 
   redis:
     image: redis:7-alpine
+    restart: unless-stopped
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 2s
@@ -83,8 +86,9 @@ services:
   durable-workflow:
     <<: *workflow
     profiles: [durable-workflow]
-    restart: "on-failure:5"
+    restart: unless-stopped
     command:
+      - --stay-running
       - --run-id
       - "${MCP_WORKFLOW_ID:-}"
       - --plan

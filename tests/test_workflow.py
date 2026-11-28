@@ -14,7 +14,7 @@ from uuid import uuid4
 from agent import MCPConnectionLost, call_tool, connect_mcp, read_history
 from runs import RUN_LEASE_SECONDS, RunStore, load_plan
 from storage import MessageStore
-from workflow import DEFAULT_PLAN, ROOT, run_workflow
+from workflow import DEFAULT_PLAN, ROOT, run_workflow, stop
 
 
 class WorkflowTests(unittest.IsolatedAsyncioTestCase):
@@ -158,6 +158,25 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(messages.last_position(run.channel), 4)
         with self.assertRaisesRegex(RuntimeError, "different task"):
             await run_workflow("Different task", 8766, self.db_path, run_id=run_id)
+
+    async def test_durable_coordinator_stays_idle_with_a_completed_run(self):
+        store = RunStore(self.db_path)
+        run = store.create("Task", self.roles)
+        messages = MessageStore(self.db_path)
+        for sender in ("user", *(role.name for role in self.roles)):
+            messages.append(run.channel, sender, "Saved reply", request_id=run.request_id(sender))
+
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, str(ROOT / "workflow.py"), "--db", str(self.db_path),
+            "--run-id", run.id, "--stay-running", stdout=asyncio.subprocess.PIPE,
+        )
+        self.addAsyncCleanup(stop, process)
+        marker = f"Workflow {run.id} completed. Coordinator is idle.\n".encode()
+        async with asyncio.timeout(5):
+            output = await process.stdout.readuntil(marker)
+        self.assertNotIn(b"Worker PID", output)
+        self.assertIsNone(process.returncode)
+        self.assertEqual(messages.last_position(run.channel), 4)
 
     def test_plan_rejects_unknown_dependencies_and_cycles(self):
         plan = self.db_path.with_suffix(".toml")

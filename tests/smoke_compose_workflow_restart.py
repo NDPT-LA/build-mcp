@@ -1,5 +1,7 @@
-"""Crash a Compose workflow coordinator and verify Docker resumes the same run."""
+"""Verify the same Compose workflow survives a coordinator or Docker Desktop restart."""
 
+import argparse
+import json
 import os
 import re
 import subprocess
@@ -12,6 +14,7 @@ from smoke_compose_resume import (
 )
 
 SERVICE = "durable-workflow"
+STACK = ("postgres", "redis", "mcp-a", "mcp-b", SERVICE)
 KILL_COORDINATOR = """
 import os
 import signal
@@ -28,20 +31,35 @@ os.kill(controllers[0], signal.SIGKILL)
 """
 
 
-def container_state(container_id):
-    return subprocess.check_output(
-        ["docker", "inspect", "-f", "{{.RestartCount}} {{.State.Status}} {{.State.ExitCode}}", container_id],
-        cwd=ROOT, text=True, timeout=10,
-    ).split()
+def container_states(container_ids):
+    fields = "{{.Id}} {{.RestartCount}} {{json .State}}"
+    try:
+        result = subprocess.run(
+            ["docker", "inspect", "-f", fields, *container_ids],
+            cwd=ROOT, capture_output=True, text=True, timeout=10,
+        )
+    except subprocess.TimeoutExpired:
+        return {}
+    if result.returncode:
+        return {}
+    states = {}
+    for line in result.stdout.splitlines():
+        container_id, restarts, state_json = line.split(maxsplit=2)
+        states[container_id] = {**json.loads(state_json), "RestartCount": int(restarts)}
+    return states
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--docker-desktop", action="store_true", help="Restart Docker Desktop and its containers.")
+    args = parser.parse_args()
     require(not compose("ps", "-q", SERVICE).stdout.strip(), "A durable workflow is already active.")
     compose("up", "-d", "--wait", "--wait-timeout", "60", "mcp-a", "mcp-b")
     run_id = uuid4().hex
     channel = f"ke-hoach-{run_id}"
     before = []
     started = Event()
+    restart_finished = Event()
     expected_before = [(1, "user"), (2, "writer"), (3, "editor")]
 
     def before_cut():
@@ -51,9 +69,15 @@ def main():
         require(positions(before) == expected_before, "Unexpected history before coordinator crash.")
 
     def crash():
+        if args.docker_desktop:
+            print(f"{run_id}: restarting Docker Desktop with {positions(before)} already committed.", flush=True)
+            subprocess.run(["docker", "desktop", "restart", "--timeout", "120"], cwd=ROOT, check=True, timeout=135)
+            restart_finished.set()
+            return
         print(f"{run_id}: killing the workflow process with {positions(before)} already committed.", flush=True)
         # Kill from inside so the engine observes an unexpected exit, rather than an operator stop.
         compose("exec", "-d", "-T", SERVICE, "python", "-c", KILL_COORDINATOR)
+        restart_finished.set()
 
     with interrupt_on_reviewer(before_cut, crash) as (url, interrupted, _):
         env = {
@@ -61,23 +85,40 @@ def main():
             "MCP_WORKFLOW_PLAN": "plans/parallel-review.toml", "MCP_WORKFLOW_TASK": TASK,
         }
         compose("up", "-d", "--no-deps", SERVICE, env=env)
-        container_id = compose("ps", "-a", "-q", SERVICE).stdout.strip()
-        require(container_id, "Could not identify the durable workflow container.")
+        completed = False
         try:
+            container_ids = {name: compose("ps", "-a", "-q", name).stdout.strip() for name in STACK}
+            require(all(container_ids.values()), "Could not identify every Compose service.")
+            originals = container_states(container_ids.values())
+            require(len(originals) == len(STACK), "Could not inspect every Compose service.")
+            workflow_id = container_ids[SERVICE]
             # Give Docker time to start monitoring the process before injecting the crash.
             sleep(11)
             started.set()
-            deadline = monotonic() + 150
+            deadline = monotonic() + 240
             while monotonic() < deadline:
-                restarts, state, exit_code = container_state(container_id)
-                if state == "exited" and exit_code == "0":
-                    break
-                sleep(0.5)
+                states = container_states(container_ids.values())
+                if len(states) == len(STACK) and all(
+                    state["Running"] and state.get("Health", {}).get("Status", "healthy") == "healthy"
+                    for state in states.values()
+                ) and restart_finished.is_set():
+                    restarted = {name for name, container_id in container_ids.items()
+                                 if originals[container_id]["StartedAt"] != states[container_id]["StartedAt"]}
+                    expected_restarts = set(STACK) if args.docker_desktop else {SERVICE}
+                    if restarted == expected_restarts:
+                        log = compose("logs", "--no-color", "--no-log-prefix", SERVICE).stdout
+                        if f"Workflow {run_id} completed. Coordinator is idle." in log:
+                            break
+                sleep(1)
             else:
                 raise RuntimeError(compose("logs", "--no-color", SERVICE).stdout)
-            require(interrupted.is_set() and restarts == "1", f"Expected one Docker restart, observed {restarts}.")
+            require(interrupted.is_set(), "The intended restart was not triggered.")
+            if not args.docker_desktop:
+                restarts = states[workflow_id]["RestartCount"]
+                require(restarts == 1, f"Unexpected coordinator restart count: {restarts}.")
+            completed = True
         finally:
-            if container_state(container_id)[1] != "exited":
+            if not completed:
                 compose("stop", SERVICE)
 
     log = compose("logs", "--no-color", "--no-log-prefix", SERVICE).stdout
@@ -94,7 +135,7 @@ def main():
     expected = expected_before + [(4, "technical-reviewer"), (5, "tester")]
     require(positions(after) == expected and after[:len(before)] == before,
             "Missing, duplicated or changed messages.")
-    print(f"{run_id}: Docker restarted the same container once, workers={sorted(workers)}.")
+    print(f"{run_id}: restarted services={sorted(restarted)}, workers={sorted(workers)}.")
     print(f"Completed with exactly {positions(after)}.")
 
 

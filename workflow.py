@@ -285,6 +285,10 @@ async def main(args: argparse.Namespace) -> None:
             plan=args.plan, run_id=args.run_id,
         )
 
+    if args.stay_running:
+        print(f"Workflow {args.run_id} completed. Coordinator is idle.", flush=True)
+        await asyncio.Event().wait()
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run the local MCP workflow end to end.")
@@ -293,6 +297,7 @@ if __name__ == "__main__":
     mode.add_argument("--resume", metavar="RUN_ID", help="Continue an existing workflow.")
     mode.add_argument("--status", metavar="RUN_ID", help="Show the state of an existing workflow.")
     mode.add_argument("--run-id", metavar="RUN_ID", help="Create or continue a run with a stable UUID hex ID.")
+    parser.add_argument("--stay-running", action="store_true", help="Keep the coordinator idle after completion.")
     parser.add_argument("--plan", type=Path, help="TOML roles file for a new run (default: plans/default.toml).")
     endpoints = parser.add_mutually_exclusive_group()
     endpoints.add_argument("--port", type=int, help="Port for a local MCP server (default: 8766).")
@@ -314,6 +319,8 @@ if __name__ == "__main__":
         parser.error("provide a task, --resume RUN_ID, or --status RUN_ID")
     if args.run_id is not None and not re.fullmatch(r"[0-9a-f]{32}", args.run_id):
         parser.error("--run-id requires 32 lowercase hexadecimal characters")
+    if args.stay_running and args.run_id is None:
+        parser.error("--stay-running requires --run-id")
     if args.port is not None and not 1 <= args.port <= 65535:
         parser.error("port must be between 1 and 65535")
 

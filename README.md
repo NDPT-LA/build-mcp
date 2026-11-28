@@ -102,9 +102,9 @@ Script bật lại `mcp-b`. Tiến trình workflow ban đầu tự tiếp tục 
 
 Với kế hoạch duyệt song song, dùng `python3 tests/smoke_compose_resume.py --parallel`. Bài thử đợi `editor` lưu kết quả rồi ngắt `mcp-b` khi phản hồi của `technical-reviewer` còn đang đi qua proxy. Sau khi MCP quay lại, chỉ `technical-reviewer` và `tester` được khởi chạy lại. Lịch sử cuối có đúng năm tin.
 
-### Tự khởi động lại khi container workflow gặp sự cố
+### Khôi phục khi workflow hoặc Docker khởi động lại
 
-Dùng service `durable-workflow` để Docker tự khởi động lại tiến trình điều phối khi container thoát với lỗi. Tạo một ID mới cho mỗi phiên và khởi động service ở chế độ chạy nền.
+Dùng service `durable-workflow` để Docker tự khởi động lại tiến trình điều phối nếu nó dừng đột ngột. PostgreSQL, Redis và hai MCP server cũng có restart policy `unless-stopped`, nên các service đang chạy tự lên lại khi Docker khởi động. Tạo một ID mới cho mỗi phiên và khởi động service ở chế độ chạy nền.
 
 ```sh
 RUN_ID="$(python3 -c 'from uuid import uuid4; print(uuid4().hex)')"
@@ -117,13 +117,17 @@ docker compose run --rm -T workflow --status "$RUN_ID"
 
 Service dùng `plans/parallel-review.toml` theo mặc định. Có thể chọn file đã có trong image bằng `MCP_WORKFLOW_PLAN`. Docker giữ ID trong cấu hình container. Ở lần chạy đầu, workflow lưu đề bài và kế hoạch vào PostgreSQL. Sau khi khởi động lại, tiến trình mới mở cùng ID, đợi quyền điều phối cũ hết hạn, rồi bỏ qua các lượt đã có checkpoint.
 
-Docker thử khởi động lại tối đa 5 lần liên tiếp khi container thoát với lỗi. Khi workflow hoàn thành, container thoát với mã 0. Nếu chủ động dừng bằng `docker compose stop durable-workflow`, dùng `docker compose start durable-workflow` để chạy tiếp cùng phiên. [Chính sách khởi động lại của Docker](https://docs.docker.com/engine/containers/start-containers-automatically/)
+Khi workflow hoàn thành, coordinator nhả lease và ở trạng thái chờ. Nếu Docker khởi động lại sau đó, nó nhận ra run đã hoàn thành và quay về chờ. Dùng `docker compose stop durable-workflow` để chủ động dừng service và `docker compose start durable-workflow` để bật lại cùng phiên. Các service đã dừng chủ động theo chính sách `unless-stopped` tiếp tục ở trạng thái dừng sau khi Docker khởi động. [Chính sách khởi động lại của Docker](https://docs.docker.com/engine/containers/start-containers-automatically/)
 
-Bài thử dưới đây ngắt tiến trình workflow giữa lượt `technical-reviewer`, khi `editor` đã lưu. Bài thử xác nhận Docker tự khởi động lại cùng container, chỉ chạy lại các lượt còn thiếu và giữ đúng năm tin trong PostgreSQL.
+Bài thử mặc định ngắt tiến trình workflow giữa lượt `technical-reviewer`, khi `editor` đã lưu. Cờ `--docker-desktop` chạy một bài thử riêng với restart toàn bộ Docker Desktop. Lệnh này làm gián đoạn các container đang chạy trên máy. Chạy một bài mỗi lần và dừng service thử đã hoàn thành trước lần thử tiếp theo.
 
 ```sh
 python3 tests/smoke_compose_workflow_restart.py
+docker compose stop durable-workflow
+python3 tests/smoke_compose_workflow_restart.py --docker-desktop
 ```
+
+Bài thử Docker Desktop đối chiếu thời điểm khởi động của năm container, kiểm tra cùng `run_id` và xác nhận chỉ `technical-reviewer` và `tester` được chạy lại. PostgreSQL giữ nguyên ba tin đã commit và có đúng năm tin khi hoàn thành.
 
 ## Cài đặt ngoài Docker
 
