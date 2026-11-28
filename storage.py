@@ -1,11 +1,9 @@
-import sqlite3
-from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from time import time
 from uuid import uuid4
 
-DEFAULT_DB_PATH = Path(__file__).resolve().parent / ".build-mcp" / "history.sqlite3"
+from database import Database, as_database
 
 
 @dataclass
@@ -32,57 +30,19 @@ class OutboxEntry:
 
 
 class MessageStore:
-    def __init__(self, db_path: Path) -> None:
-        self.db_path = db_path.expanduser()
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.db_path)) as db:
-            db.execute(
-                """
-                CREATE TABLE IF NOT EXISTS messages (
-                    channel TEXT NOT NULL,
-                    position INTEGER NOT NULL CHECK (position > 0),
-                    sender TEXT NOT NULL,
-                    text TEXT NOT NULL,
-                    PRIMARY KEY (channel, position)
-                ) WITHOUT ROWID
-                """
-            )
-
-            db.execute(
-                """
-                CREATE TABLE IF NOT EXISTS notification_outbox (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    channel TEXT NOT NULL,
-                    position INTEGER NOT NULL CHECK (position > 0),
-                    available_at REAL NOT NULL DEFAULT 0,
-                    claim_token TEXT,
-                    UNIQUE (channel, position)
-                )
-                """
-            )
-            db.execute(
-                "CREATE INDEX IF NOT EXISTS outbox_ready ON notification_outbox (available_at, id)"
-            )
-
-            db.execute(
-                """
-                CREATE TABLE IF NOT EXISTS message_requests (
-                    channel TEXT NOT NULL,
-                    sender TEXT NOT NULL,
-                    request_id TEXT NOT NULL,
-                    position INTEGER NOT NULL,
-                    PRIMARY KEY (channel, sender, request_id)
-                ) WITHOUT ROWID
-                """
-            )
+    def __init__(self, source: Database | Path) -> None:
+        self.database = as_database(source)
 
     def append(
         self, channel: str, sender: str, text: str, *,
         request_id: str | None = None, notify_via_redis: bool = False,
     ) -> MessageWrite:
-        with closing(sqlite3.connect(self.db_path)) as db, db:
+        with self.database.connection() as db:
             # Reserve the next position and insert the message in the same write transaction.
-            db.execute("BEGIN IMMEDIATE")
+            if db.postgres:
+                db.execute("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", (channel,))
+            else:
+                db.execute("BEGIN IMMEDIATE")
             if request_id is not None:
                 saved = db.execute(
                     """
@@ -120,65 +80,67 @@ class MessageStore:
             return MessageWrite(position, created=True)
 
     def claim_notification(self, lease_seconds: float) -> OutboxEntry | None:
-        with closing(sqlite3.connect(self.db_path)) as db:
-            pending = db.execute(
-                """
+        with self.database.connection() as db:
+            now = db.server_time() if db.postgres else time()
+            selection = """
                 SELECT id, channel FROM notification_outbox
                 WHERE available_at <= ? ORDER BY available_at, id LIMIT 1
-                """,
-                (time(),),
-            ).fetchone()
+                """
+            if db.postgres:
+                selection += " FOR UPDATE SKIP LOCKED"
+            pending = db.execute(selection, (now,)).fetchone()
             if pending is None:
                 return None
 
             entry_id, channel = pending
             claim_token = uuid4().hex
-            now = time()
-            with db:
-                # The conditional UPDATE lets only one server claim this entry.
-                claimed = db.execute(
-                    """
-                    UPDATE notification_outbox SET claim_token = ?, available_at = ?
-                    WHERE id = ? AND available_at <= ?
-                    """,
-                    (claim_token, now + lease_seconds, entry_id, now),
-                ).rowcount
+            now = db.server_time() if db.postgres else time()
+            # The conditional UPDATE also protects SQLite, which has no row locking.
+            claimed = db.execute(
+                """
+                UPDATE notification_outbox SET claim_token = ?, available_at = ?
+                WHERE id = ? AND available_at <= ?
+                """,
+                (claim_token, now + lease_seconds, entry_id, now),
+            ).rowcount
             if claimed:
                 return OutboxEntry(entry_id, channel, claim_token)
             return None
 
     def acknowledge_notification(self, entry: OutboxEntry) -> None:
-        with closing(sqlite3.connect(self.db_path)) as db, db:
+        with self.database.connection() as db:
             db.execute(
                 "DELETE FROM notification_outbox WHERE id = ? AND claim_token = ?",
                 (entry.id, entry.claim_token),
             )
 
     def retry_notification(self, entry: OutboxEntry, delay: float) -> None:
-        with closing(sqlite3.connect(self.db_path)) as db, db:
+        with self.database.connection() as db:
+            now = db.server_time() if db.postgres else time()
             db.execute(
                 """
                 UPDATE notification_outbox SET claim_token = NULL, available_at = ?
                 WHERE id = ? AND claim_token = ?
                 """,
-                (time() + delay, entry.id, entry.claim_token),
+                (now + delay, entry.id, entry.claim_token),
             )
 
     def read(self, channel: str, after: int, limit: int | None) -> list[Message]:
-        with closing(sqlite3.connect(self.db_path)) as db:
-            rows = db.execute(
-                """
+        with self.database.connection() as db:
+            query = """
                 SELECT sender, text FROM messages
                 WHERE channel = ? AND position > ?
                 ORDER BY position
-                LIMIT ?
-                """,
-                (channel, after, -1 if limit is None else limit),
-            )
+                """
+            arguments = (channel, after)
+            if limit is not None:
+                query += " LIMIT ?"
+                arguments = (*arguments, limit)
+            rows = db.execute(query, arguments)
             return [Message(sender, text) for sender, text in rows]
 
     def last_position(self, channel: str) -> int:
-        with closing(sqlite3.connect(self.db_path)) as db:
+        with self.database.connection() as db:
             return db.execute(
                 "SELECT COALESCE(MAX(position), 0) FROM messages WHERE channel = ?",
                 (channel,),

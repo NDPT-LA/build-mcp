@@ -1,9 +1,7 @@
 import asyncio
 import logging
-import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from hashlib import sha256
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.subscriptions import InMemorySubscriptionBus, ResourceUpdated, ServerEvent
@@ -11,6 +9,7 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from channel_resource import channel_uri
+from database import DB_UNAVAILABLE_ERRORS
 from storage import MessageStore
 
 logger = logging.getLogger(__name__)
@@ -29,8 +28,7 @@ class RedisSubscriptionBus(InMemorySubscriptionBus):
         super().__init__()
         self._store = store
         self._outbox_ready = asyncio.Event()
-        namespace = sha256(str(store.db_path.resolve()).encode("utf-8")).hexdigest()
-        self._stream = f"build-mcp:updates:{namespace}"
+        self._stream = f"build-mcp:updates:{store.database.namespace}"
         self._redis = Redis.from_url(
             url, decode_responses=True, protocol=2, socket_connect_timeout=5, socket_timeout=None
         )
@@ -81,8 +79,8 @@ class RedisSubscriptionBus(InMemorySubscriptionBus):
                     await asyncio.sleep(RETRY_SECONDS)
                 else:
                     await asyncio.to_thread(self._store.acknowledge_notification, entry)
-            except sqlite3.OperationalError:
-                logger.warning("SQLite notification outbox unavailable. Retrying.")
+            except DB_UNAVAILABLE_ERRORS:
+                logger.warning("Database notification outbox unavailable. Retrying.")
                 await asyncio.sleep(RETRY_SECONDS)
 
     async def _forward_updates(self, cursor: str) -> None:

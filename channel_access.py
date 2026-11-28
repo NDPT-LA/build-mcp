@@ -9,6 +9,7 @@ from mcp.types import SubscriptionsListenRequestParams
 
 from access import AccessDenied, AccessStore, Permission, token_digest
 from channel_resource import channel_from_uri
+from database import DB_UNAVAILABLE_ERRORS
 
 CHANNEL_FORBIDDEN = -32003
 WATCH_PERMISSIONS = Permission.READ | Permission.WATCH
@@ -83,14 +84,33 @@ class AuthorizedSubscriptionBus:
             return lambda: None
         digest, uris = binding
 
-        def authorized_listener(event: ServerEvent) -> None:
-            if isinstance(event, ResourceUpdated):
-                if event.uri not in uris:
-                    return
-                try:
-                    self._access.store.require(digest, channel_from_uri(event.uri), WATCH_PERMISSIONS)
-                except (AccessDenied, ValueError):
-                    return
+        pending: dict[str, asyncio.Task[None]] = {}
+
+        async def forward_update(event: ResourceUpdated) -> None:
+            try:
+                channel = channel_from_uri(event.uri)
+                await asyncio.to_thread(
+                    self._access.store.require, digest, channel, WATCH_PERMISSIONS
+                )
+            except (AccessDenied, ValueError, *DB_UNAVAILABLE_ERRORS):
+                return
+            finally:
+                pending.pop(event.uri, None)
             listener(event)
 
-        return self._bus.subscribe(authorized_listener)
+        def authorized_listener(event: ServerEvent) -> None:
+            if isinstance(event, ResourceUpdated):
+                if event.uri in uris and event.uri not in pending:
+                    # Recheck grants off the event loop, including over a network database.
+                    pending[event.uri] = asyncio.create_task(forward_update(event))
+            else:
+                listener(event)
+
+        unsubscribe = self._bus.subscribe(authorized_listener)
+
+        def close_listener() -> None:
+            unsubscribe()
+            for task in pending.values():
+                task.cancel()
+
+        return close_listener

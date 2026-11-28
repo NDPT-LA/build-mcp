@@ -5,13 +5,13 @@ import os
 import socket
 import sys
 from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, closing
 from pathlib import Path
 
 from access import AccessStore, Permission
 from agent import call_tool, connect_mcp, iter_messages, run_cli
 from runs import RUN_LEASE_SECONDS, Role, RunStore, WorkflowRun
-from storage import DEFAULT_DB_PATH
+from database import POSTGRES_ENV, Database, add_database_arguments, database_from_args
 
 ROOT = Path(__file__).resolve().parent
 ROLES = (
@@ -82,7 +82,7 @@ async def run_agent(port: int, run: WorkflowRun, role: Role, token: str) -> None
 
 @asynccontextmanager
 async def start_server(
-    port: int, db_path: Path, redis_url: str | None
+    port: int, db_path: Database | Path, redis_url: str | None
 ) -> AsyncIterator[asyncio.subprocess.Process]:
     with socket.socket() as probe:
         # Match the HTTP server's socket behavior when a previous run left TIME_WAIT entries.
@@ -92,11 +92,15 @@ async def start_server(
         except OSError as error:
             raise RuntimeError(f"Cannot use local port {port}: {error.strerror}") from error
 
+    postgres_dsn = db_path.postgres_dsn if isinstance(db_path, Database) else None
+    sqlite_path = db_path.path if isinstance(db_path, Database) else db_path
+    database_args = ["--db", str(sqlite_path)] if sqlite_path is not None else []
     server = await asyncio.create_subprocess_exec(
         sys.executable, str(ROOT / "server.py"), "--http", "--port", str(port),
-        "--db", str(db_path),
+        *database_args,
         env={
             **os.environ,
+            POSTGRES_ENV: postgres_dsn or "",
             "BUILD_MCP_REDIS_URL": redis_url or "",
             "BUILD_MCP_WATCH_PARENT": "1",
         },
@@ -118,7 +122,7 @@ async def keep_claim(store: RunStore, run_id: str, token: str) -> None:
 
 
 async def execute_run(
-    run: WorkflowRun, completed: set[str], ports: list[int], db_path: Path, redis_url: str | None
+    run: WorkflowRun, completed: set[str], ports: list[int], db_path: Database | Path, redis_url: str | None
 ) -> None:
     access = AccessStore(db_path)
     async with AsyncExitStack() as resources:
@@ -161,7 +165,7 @@ async def execute_run(
 
 
 async def run_workflow(
-    task: str | None, port: int, db_path: Path, *,
+    task: str | None, port: int, db_path: Database | Path, *,
     peer_port: int | None = None, redis_url: str | None = None, resume: str | None = None,
 ) -> None:
     if peer_port is not None and (not redis_url or peer_port == port):
@@ -189,7 +193,7 @@ async def run_workflow(
         async with asyncio.TaskGroup() as supervisor:
             heartbeat = supervisor.create_task(keep_claim(store, run.id, token))
             try:
-                await execute_run(run, completed, ports, db_path, redis_url)
+                await execute_run(run, completed, ports, store.database, redis_url)
                 if store.status(run)["status"] != "completed":
                     raise RuntimeError(f"Workflow {run.id} vẫn còn lượt chưa ghi kết quả.")
             finally:
@@ -205,15 +209,16 @@ async def run_workflow(
 
 
 async def main(args: argparse.Namespace) -> None:
-    if args.status is not None:
-        store = RunStore(args.db)
-        print(json.dumps(store.status(store.get(args.status)), ensure_ascii=False, indent=2))
-        return
+    with closing(database_from_args(args)) as database:
+        if args.status is not None:
+            store = RunStore(database)
+            print(json.dumps(store.status(store.get(args.status)), ensure_ascii=False, indent=2))
+            return
 
-    await run_workflow(
-        args.task, args.port, args.db, peer_port=args.peer_port, redis_url=args.redis_url,
-        resume=args.resume,
-    )
+        await run_workflow(
+            args.task, args.port, database, peer_port=args.peer_port, redis_url=args.redis_url,
+            resume=args.resume,
+        )
 
 
 if __name__ == "__main__":
@@ -223,7 +228,7 @@ if __name__ == "__main__":
     mode.add_argument("--resume", metavar="RUN_ID", help="Continue an existing workflow.")
     mode.add_argument("--status", metavar="RUN_ID", help="Show the state of an existing workflow.")
     parser.add_argument("--port", type=int, default=8766, help="Port for the workflow's MCP server.")
-    parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="SQLite history file.")
+    add_database_arguments(parser)
     parser.add_argument("--peer-port", type=int, help="Start a second MCP server on this port.")
     parser.add_argument("--redis-url", default=os.getenv("BUILD_MCP_REDIS_URL"))
     args = parser.parse_args()

@@ -1,12 +1,10 @@
 import json
-import sqlite3
-from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import time
 from uuid import uuid4
 
-from storage import MessageStore
+from database import Database, as_database
 
 RUN_LEASE_SECONDS = 10
 
@@ -31,27 +29,14 @@ class WorkflowRun:
 
 
 class RunStore:
-    def __init__(self, db_path: Path) -> None:
-        self.db_path = MessageStore(db_path).db_path
-        with closing(sqlite3.connect(self.db_path)) as db:
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS workflow_runs (
-                    id TEXT PRIMARY KEY,
-                    channel TEXT NOT NULL UNIQUE,
-                    task TEXT NOT NULL,
-                    plan TEXT NOT NULL,
-                    started INTEGER NOT NULL DEFAULT 0,
-                    lease_owner TEXT,
-                    lease_until REAL NOT NULL DEFAULT 0,
-                    last_error TEXT
-                )
-            """)
+    def __init__(self, source: Database | Path) -> None:
+        self.database = as_database(source)
 
     def create(self, task: str, roles: tuple[Role, ...]) -> WorkflowRun:
         run_id = uuid4().hex
         run = WorkflowRun(run_id, f"ke-hoach-{run_id}", task, roles)
         plan = json.dumps([asdict(role) for role in roles], ensure_ascii=False)
-        with closing(sqlite3.connect(self.db_path)) as db, db:
+        with self.database.connection() as db:
             db.execute(
                 "INSERT INTO workflow_runs (id, channel, task, plan) VALUES (?, ?, ?, ?)",
                 (run.id, run.channel, run.task, plan),
@@ -59,18 +44,22 @@ class RunStore:
         return run
 
     def get(self, run_id: str) -> WorkflowRun:
-        with closing(sqlite3.connect(self.db_path)) as db:
+        with self.database.connection() as db:
             row = db.execute(
                 "SELECT channel, task, plan FROM workflow_runs WHERE id = ?", (run_id,)
             ).fetchone()
         if row is None:
-            raise RuntimeError(f"Không tìm thấy workflow {run_id}. Hãy kiểm tra run_id và --db.")
+            raise RuntimeError(f"Không tìm thấy workflow {run_id}. Hãy kiểm tra run_id và cấu hình cơ sở dữ liệu.")
         channel, task, plan = row
         return WorkflowRun(run_id, channel, task, tuple(Role(**role) for role in json.loads(plan)))
 
     def status(self, run: WorkflowRun) -> dict:
-        with closing(sqlite3.connect(self.db_path)) as db:
-            db.execute("BEGIN")
+        with self.database.connection() as db:
+            if db.postgres:
+                db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            else:
+                db.execute("BEGIN")
+            now = db.server_time() if db.postgres else time()
             started, lease_until, last_error = db.execute(
                 "SELECT started, lease_until, last_error FROM workflow_runs WHERE id = ?", (run.id,)
             ).fetchone()
@@ -87,7 +76,7 @@ class RunStore:
         next_agent = next((sender for sender in senders if sender not in positions), None)
         if next_agent is None:
             state = "completed"
-        elif lease_until > time():
+        elif lease_until > now:
             state = "running"
         elif last_error is not None:
             state = "failed"
@@ -114,8 +103,8 @@ class RunStore:
 
     def claim(self, run_id: str) -> str:
         token = uuid4().hex
-        now = time()
-        with closing(sqlite3.connect(self.db_path)) as db, db:
+        with self.database.connection() as db:
+            now = db.server_time() if db.postgres else time()
             updated = db.execute(
                 """
                 UPDATE workflow_runs
@@ -129,8 +118,8 @@ class RunStore:
         return token
 
     def renew(self, run_id: str, token: str) -> bool:
-        now = time()
-        with closing(sqlite3.connect(self.db_path)) as db, db:
+        with self.database.connection() as db:
+            now = db.server_time() if db.postgres else time()
             updated = db.execute(
                 """
                 UPDATE workflow_runs SET lease_until = ?
@@ -141,7 +130,7 @@ class RunStore:
         return updated == 1
 
     def release(self, run_id: str, token: str, last_error: str | None) -> None:
-        with closing(sqlite3.connect(self.db_path)) as db, db:
+        with self.database.connection() as db:
             db.execute(
                 """
                 UPDATE workflow_runs SET lease_owner = NULL, lease_until = 0, last_error = ?

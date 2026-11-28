@@ -1,6 +1,5 @@
 import argparse
 import json
-import sqlite3
 from contextlib import closing
 from dataclasses import dataclass, field
 from enum import IntFlag
@@ -10,7 +9,7 @@ from secrets import token_urlsafe
 from time import time
 from uuid import uuid4
 
-from storage import DEFAULT_DB_PATH
+from database import INTEGRITY_ERRORS, Database, add_database_arguments, as_database, database_from_args
 
 
 class Permission(IntFlag):
@@ -34,32 +33,16 @@ def token_digest(token: str) -> str:
 
 
 class AccessStore:
-    def __init__(self, db_path: Path) -> None:
-        self.db_path = db_path.expanduser()
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.db_path)) as db:
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS access_credentials (
-                    id TEXT PRIMARY KEY,
-                    token_digest TEXT NOT NULL UNIQUE,
-                    name TEXT NOT NULL,
-                    kind TEXT NOT NULL CHECK (kind IN ('user', 'agent')),
-                    expires_at REAL
-                );
-                CREATE TABLE IF NOT EXISTS channel_grants (
-                    credential_id TEXT NOT NULL REFERENCES access_credentials(id) ON DELETE CASCADE,
-                    channel TEXT NOT NULL,
-                    permissions INTEGER NOT NULL CHECK (permissions BETWEEN 1 AND 7),
-                    PRIMARY KEY (credential_id, channel)
-                ) WITHOUT ROWID;
-                """)
+    def __init__(self, source: Database | Path) -> None:
+        self.database = as_database(source)
 
     def issue(self, name: str, kind: str, *, ttl_seconds: int | None = None) -> Credential:
         if not name.strip():
             raise ValueError("Credential name must be non-empty.")
         credential = Credential(uuid4().hex, token_urlsafe(32))
-        expires_at = None if ttl_seconds is None else time() + ttl_seconds
-        with closing(sqlite3.connect(self.db_path)) as db, db:
+        with self.database.connection() as db:
+            now = db.server_time() if db.postgres else time()
+            expires_at = None if ttl_seconds is None else now + ttl_seconds
             db.execute(
                 "INSERT INTO access_credentials VALUES (?, ?, ?, ?, ?)",
                 (credential.id, token_digest(credential.token), name, kind, expires_at),
@@ -69,27 +52,25 @@ class AccessStore:
     def grant(self, credential_id: str, channel: str, permissions: Permission) -> None:
         if not channel.strip():
             raise ValueError("Channel must be non-empty.")
-        with closing(sqlite3.connect(self.db_path)) as db, db:
-            db.execute("PRAGMA foreign_keys = ON")
+        with self.database.connection() as db:
             try:
                 db.execute("""
                     INSERT INTO channel_grants (credential_id, channel, permissions) VALUES (?, ?, ?)
                     ON CONFLICT (credential_id, channel) DO UPDATE SET
                         permissions = channel_grants.permissions | excluded.permissions
                     """, (credential_id, channel, int(permissions)))
-            except sqlite3.IntegrityError as error:
+            except INTEGRITY_ERRORS as error:
                 raise ValueError("Invalid credential ID or permissions.") from error
 
     def revoke_channel(self, credential_id: str, channel: str) -> None:
-        with closing(sqlite3.connect(self.db_path)) as db, db:
+        with self.database.connection() as db:
             db.execute(
                 "DELETE FROM channel_grants WHERE credential_id = ? AND channel = ?",
                 (credential_id, channel),
             )
 
     def revoke_token(self, credential_id: str) -> None:
-        with closing(sqlite3.connect(self.db_path)) as db, db:
-            db.execute("PRAGMA foreign_keys = ON")
+        with self.database.connection() as db:
             db.execute("DELETE FROM access_credentials WHERE id = ?", (credential_id,))
 
     def require(
@@ -97,13 +78,14 @@ class AccessStore:
     ) -> str:
         if digest is None:
             raise AccessDenied("A valid Build MCP token is required.")
-        with closing(sqlite3.connect(self.db_path)) as db:
+        with self.database.connection() as db:
+            now = db.server_time() if db.postgres else time()
             row = db.execute("""
                 SELECT c.name, COALESCE(g.permissions, 0)
                 FROM access_credentials AS c
                 LEFT JOIN channel_grants AS g ON g.credential_id = c.id AND g.channel = ?
                 WHERE c.token_digest = ? AND (c.expires_at IS NULL OR c.expires_at > ?)
-                """, (channel, digest, time())).fetchone()
+                """, (channel, digest, now)).fetchone()
         if row is None:
             raise AccessDenied("A valid Build MCP token is required.")
         name, granted = row
@@ -114,7 +96,7 @@ class AccessStore:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Manage local channel credentials.")
-    parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
+    add_database_arguments(parser)
     commands = parser.add_subparsers(dest="command", required=True)
 
     issue = commands.add_parser("issue", help="Issue a token with no channel grants.")
@@ -135,20 +117,21 @@ def main() -> None:
     revoke_token.add_argument("credential_id")
 
     args = parser.parse_args()
-    store = AccessStore(args.db)
     try:
-        if args.command == "issue":
-            credential = store.issue(args.name, args.kind)
-            print(json.dumps({"credential_id": credential.id, "token": credential.token}))
-        elif args.command == "grant":
-            granted = Permission(0)
-            for name in args.permissions:
-                granted |= permissions[name]
-            store.grant(args.credential_id, args.channel, granted)
-        elif args.command == "revoke-channel":
-            store.revoke_channel(args.credential_id, args.channel)
-        else:
-            store.revoke_token(args.credential_id)
+        with closing(database_from_args(args)) as database:
+            store = AccessStore(database)
+            if args.command == "issue":
+                credential = store.issue(args.name, args.kind)
+                print(json.dumps({"credential_id": credential.id, "token": credential.token}))
+            elif args.command == "grant":
+                granted = Permission(0)
+                for name in args.permissions:
+                    granted |= permissions[name]
+                store.grant(args.credential_id, args.channel, granted)
+            elif args.command == "revoke-channel":
+                store.revoke_channel(args.credential_id, args.channel)
+            else:
+                store.revoke_token(args.credential_id)
     except ValueError as error:
         parser.error(str(error))
 

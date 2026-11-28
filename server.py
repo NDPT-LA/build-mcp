@@ -2,7 +2,7 @@ import argparse
 import asyncio
 import json
 import os
-from pathlib import Path
+from contextlib import closing
 
 from anyio import CancelScope, to_thread
 from mcp.server.mcpserver import Context, MCPServer
@@ -11,17 +11,17 @@ from mcp.server.subscriptions import InMemorySubscriptionBus
 
 from access import AccessDenied, AccessStore, Permission
 from channel_access import AuthorizedSubscriptionBus, ChannelAccess
-
 from channel_resource import CHANNEL_RESOURCE, channel_uri
+from database import add_database_arguments, database_from_args
 from redis_bus import RedisSubscriptionBus
-from storage import DEFAULT_DB_PATH, Message, MessageStore, MessageWrite, RequestConflict
+from storage import Message, MessageStore, MessageWrite, RequestConflict
 from supervisor import watch_workflow_parent
 
 
 def create_server(
     store: MessageStore, redis_url: str | None = None, *, stdio_token: str | None = None
 ) -> MCPServer:
-    access = ChannelAccess(AccessStore(store.db_path), stdio_token)
+    access = ChannelAccess(AccessStore(store.database), stdio_token)
     redis_bus = RedisSubscriptionBus(redis_url, store) if redis_url else None
     bus = AuthorizedSubscriptionBus(redis_bus or InMemorySubscriptionBus(), access)
     mcp = MCPServer(
@@ -87,7 +87,7 @@ def create_server(
         Omitting limit returns all messages after the given position.
         """
         if not 0 <= after < 2**63:
-            raise ToolError("after must be a non-negative SQLite integer.")
+            raise ToolError("after must be a non-negative 64-bit integer.")
         if limit is not None and not 1 <= limit <= 100:
             raise ToolError("limit must be between 1 and 100.")
 
@@ -104,19 +104,20 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Start the Build MCP server.")
     parser.add_argument("--http", action="store_true", help="Share a server on localhost.")
     parser.add_argument("--port", type=int, default=8765, help="Port for Streamable HTTP.")
-    parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="SQLite history file.")
+    add_database_arguments(parser)
     parser.add_argument(
         "--redis-url", default=os.getenv("BUILD_MCP_REDIS_URL"),
         help="Redis URL for sharing notifications between MCP processes.",
     )
     args = parser.parse_args()
-    mcp = create_server(
-        MessageStore(args.db), args.redis_url,
-        stdio_token=None if args.http else os.getenv("BUILD_MCP_TOKEN"),
-    )
+    with closing(database_from_args(args)) as database:
+        mcp = create_server(
+            MessageStore(database), args.redis_url,
+            stdio_token=None if args.http else os.getenv("BUILD_MCP_TOKEN"),
+        )
 
-    if args.http:
-        watch_workflow_parent()
-        mcp.run(transport="streamable-http", host="127.0.0.1", port=args.port)
-    else:
-        mcp.run(transport="stdio")
+        if args.http:
+            watch_workflow_parent()
+            mcp.run(transport="streamable-http", host="127.0.0.1", port=args.port)
+        else:
+            mcp.run(transport="stdio")
