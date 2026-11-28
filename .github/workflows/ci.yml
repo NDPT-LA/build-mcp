@@ -1,0 +1,39 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: integration
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 3s --health-timeout 3s --health-retries 15
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 3s --health-timeout 3s --health-retries 15
+    env:
+      BUILD_MCP_TEST_POSTGRES_DSN: postgresql://postgres:integration@127.0.0.1:5432/postgres
+      BUILD_MCP_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.1"
+      - run: uv run --locked python -m unittest discover -s tests -v
+      - run: docker build -t build-mcp:ci .
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: uv run --locked python scripts/inspector_contract.py
