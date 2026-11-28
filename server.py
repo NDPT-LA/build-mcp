@@ -10,7 +10,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from channel_resource import CHANNEL_RESOURCE, channel_uri
 from redis_bus import RedisSubscriptionBus
-from storage import DEFAULT_DB_PATH, Message, MessageStore
+from storage import DEFAULT_DB_PATH, Message, MessageStore, MessageWrite, RequestConflict
+from supervisor import watch_workflow_parent
 
 
 def create_server(store: MessageStore, redis_url: str | None = None) -> MCPServer:
@@ -33,22 +34,33 @@ def create_server(store: MessageStore, redis_url: str | None = None) -> MCPServe
         return json.dumps({"channel": channel, "last_position": position})
 
     @mcp.tool()
-    async def post_message(channel: str, sender: str, text: str, ctx: Context) -> int:
-        """Append a message to a shared channel and return its position, starting at 1."""
+    async def post_message(
+        channel: str, sender: str, text: str, ctx: Context, request_id: str | None = None
+    ) -> int:
+        """Return the message position. Reuse request_id with the same sender, channel, and text to retry."""
         if not all(value.strip() for value in (channel, sender, text)):
             raise ToolError("Channel, sender, and message text must be non-empty.")
 
-        def append() -> int:
-            return store.append(channel, sender, text, notify_via_redis=bus is not None)
+        if request_id is not None and not request_id.strip():
+            raise ToolError("request_id must be non-empty.")
+
+        def append() -> MessageWrite:
+            return store.append(
+                channel, sender, text, request_id=request_id, notify_via_redis=bus is not None
+            )
 
         # Finish the local write and signal the relay even if the caller disconnects.
         with CancelScope(shield=True):
-            position = await to_thread.run_sync(append)
-            if bus is None:
-                await ctx.notify_resource_updated(channel_uri(channel))
-            else:
-                bus.wake_outbox()
-        return position
+            try:
+                result = await to_thread.run_sync(append)
+            except RequestConflict as error:
+                raise ToolError(str(error)) from error
+            if result.created:
+                if bus is None:
+                    await ctx.notify_resource_updated(channel_uri(channel))
+                else:
+                    bus.wake_outbox()
+        return result.position
 
     @mcp.tool()
     async def read_messages(
@@ -82,6 +94,7 @@ if __name__ == "__main__":
     mcp = create_server(MessageStore(args.db), args.redis_url)
 
     if args.http:
+        watch_workflow_parent()
         mcp.run(transport="streamable-http", host="127.0.0.1", port=args.port)
     else:
         mcp.run(transport="stdio")

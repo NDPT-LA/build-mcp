@@ -359,3 +359,39 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         "SELECT channel, position FROM notification_outbox"
                     ).fetchall()
                 self.assertEqual(pending, [("alpha", 1)])
+
+    async def test_concurrent_request_id_retries_return_one_message_position(self):
+        arguments = {
+            "channel": "alpha", "sender": "writer", "text": "Draft", "request_id": "task-42",
+        }
+        async with self.connect() as first, self.connect() as second:
+            results = await asyncio.gather(
+                self.call(first, "post_message", **arguments),
+                self.call(second, "post_message", **arguments),
+            )
+            self.assertEqual(results, [1, 1])
+            self.assertEqual(await self.call(second, "read_messages", channel="alpha"), [
+                {"sender": "writer", "text": "Draft"}
+            ])
+
+        async with self.connect() as restarted:
+            self.assertEqual(await self.call(restarted, "post_message", **arguments), 1)
+            self.assertEqual(await self.call(restarted, "post_message", channel="alpha",
+                                             sender="writer", text="Next"), 2)
+
+    async def test_request_id_rejects_changed_payload_and_is_scoped(self):
+        arguments = {
+            "channel": "alpha", "sender": "writer", "text": "Draft", "request_id": "task-42",
+        }
+        async with self.connect() as client:
+            self.assertEqual(await self.call(client, "post_message", **arguments), 1)
+            conflict = await client.call_tool("post_message", {**arguments, "text": "Changed"})
+            self.assertTrue(conflict.is_error)
+            self.assertIn("different message text", conflict.content[0].text)
+            blank = await client.call_tool("post_message", {**arguments, "request_id": " "})
+            self.assertTrue(blank.is_error)
+            self.assertIn("request_id must be non-empty", blank.content[0].text)
+            self.assertEqual(await self.call(client, "post_message",
+                                             **{**arguments, "sender": "reviewer"}), 2)
+            self.assertEqual(await self.call(client, "post_message",
+                                             **{**arguments, "channel": "beta"}), 1)

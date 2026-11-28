@@ -11,6 +11,7 @@ from mcp.client.subscriptions import ResourceUpdated, SubscriptionLost
 from mcp.shared.exceptions import MCPError
 
 from channel_resource import channel_uri
+from supervisor import watch_workflow_parent
 
 PAGE_SIZE = 20
 CONTEXT_MESSAGES = 20
@@ -157,9 +158,10 @@ async def main(args: argparse.Namespace) -> None:
             flush=True,
         )
         reply = await asyncio.to_thread(generate_reply, args.model, args.instruction, history)
-        position = await call_tool(
-            client, "post_message", {"channel": args.channel, "sender": args.name, "text": reply}
-        )
+        arguments = {"channel": args.channel, "sender": args.name, "text": reply}
+        if args.request_id is not None:
+            arguments["request_id"] = args.request_id
+        position = await call_tool(client, "post_message", arguments)
         print(f"[{args.name}] Tin nhắn #{position} từ {args.model}\n{reply}")
 
 
@@ -178,6 +180,7 @@ def run_cli(coroutine, parser: argparse.ArgumentParser) -> None:
 
 
 if __name__ == "__main__":
+    watch_workflow_parent()
     parser = argparse.ArgumentParser(description="Run a local Ollama agent over MCP.")
     parser.add_argument("--mcp-port", type=int, default=8765)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -187,6 +190,7 @@ if __name__ == "__main__":
     run.add_argument("--model", required=True)
     run.add_argument("--instruction", required=True)
     run.add_argument("--after", help="Wait for a message from this sender before replying.")
+    run.add_argument("--request-id", help="Stable ID for posting this reply.")
     history = commands.add_parser("history", help="Read the channel without invoking a model.")
     history.add_argument("channel")
     history.add_argument("--after-position", type=int, default=0)

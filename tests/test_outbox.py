@@ -99,3 +99,18 @@ class OutboxRelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(publish.await_args_list, [call(event), call(event)])
         with closing(sqlite3.connect(db_path)) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM notification_outbox").fetchone(), (0,))
+
+
+class IdempotentOutboxTests(unittest.TestCase):
+    def test_retry_creates_no_second_outbox_entry(self):
+        db_path = Path(self.enterContext(TemporaryDirectory())) / "history.sqlite3"
+        store = MessageStore(db_path)
+        arguments = {"request_id": "step-1", "notify_via_redis": True}
+        first = store.append("alpha", "writer", "Draft", **arguments)
+        retry = store.append("alpha", "writer", "Draft", **arguments)
+        self.assertTrue(first.created)
+        self.assertFalse(retry.created)
+        self.assertEqual(first.position, retry.position)
+        with closing(sqlite3.connect(db_path)) as db:
+            pending = db.execute("SELECT channel, position FROM notification_outbox").fetchall()
+        self.assertEqual(pending, [("alpha", 1)])

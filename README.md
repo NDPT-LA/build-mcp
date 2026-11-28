@@ -34,7 +34,22 @@ Cần [Ollama](https://docs.ollama.com/) đang chạy và có các model `gemma3
 uv run --locked workflow.py "Lập kế hoạch cho một CLI quản lý việc cá nhân chạy offline"
 ```
 
-[workflow.py](workflow.py) mở một MCP server ở `127.0.0.1:8766` và tạo một kênh `ke-hoach-<id>` cho lần chạy. Ba agent đăng ký nhận thông báo tin mới qua MCP và phản hồi theo thứ tự `user → writer → reviewer → tester`. Workflow in tên kênh, in lịch sử và tắt server. Dùng `--port` nếu cổng mặc định đang được dùng.
+[workflow.py](workflow.py) lưu một phiên gồm `run_id`, yêu cầu, cấu hình các agent và kênh riêng trong SQLite. Nó mở MCP server ở `127.0.0.1:8766`. Các agent đăng ký nhận thông báo qua MCP và phản hồi theo thứ tự `user → writer → reviewer → tester`. Workflow in ID, tên kênh và lịch sử rồi tắt server. Dùng `--port` nếu cổng mặc định đang được dùng.
+
+### Xem trạng thái và tiếp tục
+
+Sao chép giá trị in ở dòng `Run ID`:
+
+```sh
+uv run --locked workflow.py --status RUN_ID
+uv run --locked workflow.py --resume RUN_ID
+```
+
+`--status` đọc SQLite trực tiếp và in JSON gồm trạng thái, `next_agent`, vị trí các tin đã hoàn thành và lỗi lần chạy gần nhất nếu phiên đang lỗi. Lệnh này chạy khi MCP server và Ollama đã tắt. Khi dùng `--db`, cả ba thao tác tạo, xem và tiếp tục phải dùng cùng file SQLite.
+
+Mỗi lượt có một `request_id` cố định theo `run_id` và vai trò. Khi tiếp tục, workflow chỉ khởi động những agent chưa lưu kết quả. Một lượt Ollama đang dở được chạy lại; kết quả đã lưu được dùng lại. Nếu dùng hai tiến trình MCP, truyền lại `--peer-port` và cấu hình Redis khi tiếp tục.
+
+SQLite cấp quyền điều phối phiên trong 10 giây và tiến trình điều phối gia hạn quyền khi còn chạy. Khi worker lỗi, tiến trình điều phối lưu lỗi và nhả quyền. Nếu tiến trình điều phối bị tắt đột ngột, các tiến trình con tự dừng khi mất kết nối với nó và phiên có thể tiếp tục sau khi quyền cũ hết hạn.
 
 ## Chạy từng agent
 
@@ -72,7 +87,9 @@ uv run --locked agent.py history 'ke-hoach-<id>' --after-position 0 --limit 2
 uv run --locked agent.py history 'ke-hoach-<id>' --after-position 2 --limit 2
 ```
 
-`post_message` trả về vị trí của tin trong kênh, bắt đầu từ 1. Tool `read_messages(channel, after=0, limit=None)` đọc các tin có vị trí **lớn hơn** `after`, theo thứ tự đăng. `limit` nhận giá trị từ 1 đến 100 khi đọc một trang. Lệnh `history` bỏ `--limit` sẽ tự ghép các trang.
+`post_message` trả về vị trí của tin trong kênh, bắt đầu từ 1. Khi cần gửi lại một yêu cầu, truyền cùng `request_id`, kênh, người gửi và nội dung. Server trả về vị trí đã lưu. Nếu nội dung khác với yêu cầu trước trong cùng kênh và người gửi, tool trả lỗi. `request_id` là đối số của tool và được lưu trong SQLite.
+
+Tool `read_messages(channel, after=0, limit=None)` đọc các tin có vị trí **lớn hơn** `after`, theo thứ tự đăng. `limit` nhận giá trị từ 1 đến 100 khi đọc một trang. Lệnh `history` bỏ `--limit` sẽ tự ghép các trang.
 
 ## Thông báo tin mới
 

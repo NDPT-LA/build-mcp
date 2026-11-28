@@ -14,6 +14,16 @@ class Message:
     text: str
 
 
+class RequestConflict(ValueError):
+    """A request ID was reused with different message content."""
+
+
+@dataclass(frozen=True)
+class MessageWrite:
+    position: int
+    created: bool
+
+
 @dataclass(frozen=True)
 class OutboxEntry:
     id: int
@@ -54,10 +64,41 @@ class MessageStore:
                 "CREATE INDEX IF NOT EXISTS outbox_ready ON notification_outbox (available_at, id)"
             )
 
-    def append(self, channel: str, sender: str, text: str, *, notify_via_redis: bool = False) -> int:
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS message_requests (
+                    channel TEXT NOT NULL,
+                    sender TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    PRIMARY KEY (channel, sender, request_id)
+                ) WITHOUT ROWID
+                """
+            )
+
+    def append(
+        self, channel: str, sender: str, text: str, *,
+        request_id: str | None = None, notify_via_redis: bool = False,
+    ) -> MessageWrite:
         with closing(sqlite3.connect(self.db_path)) as db, db:
             # Reserve the next position and insert the message in the same write transaction.
             db.execute("BEGIN IMMEDIATE")
+            if request_id is not None:
+                saved = db.execute(
+                    """
+                    SELECT r.position, m.text
+                    FROM message_requests AS r
+                    JOIN messages AS m ON m.channel = r.channel AND m.position = r.position
+                    WHERE r.channel = ? AND r.sender = ? AND r.request_id = ?
+                    """,
+                    (channel, sender, request_id),
+                ).fetchone()
+                if saved is not None:
+                    position, original_text = saved
+                    if text != original_text:
+                        raise RequestConflict("request_id already used with different message text.")
+                    return MessageWrite(position, created=False)
+
             position = db.execute(
                 "SELECT COALESCE(MAX(position), 0) + 1 FROM messages WHERE channel = ?",
                 (channel,),
@@ -66,12 +107,17 @@ class MessageStore:
                 "INSERT INTO messages (channel, position, sender, text) VALUES (?, ?, ?, ?)",
                 (channel, position, sender, text),
             )
+            if request_id is not None:
+                db.execute(
+                    "INSERT INTO message_requests (channel, sender, request_id, position) VALUES (?, ?, ?, ?)",
+                    (channel, sender, request_id, position),
+                )
             if notify_via_redis:
                 db.execute(
                     "INSERT INTO notification_outbox (channel, position) VALUES (?, ?)",
                     (channel, position),
                 )
-            return position
+            return MessageWrite(position, created=True)
 
     def claim_notification(self, lease_seconds: float) -> OutboxEntry | None:
         with closing(sqlite3.connect(self.db_path)) as db:
