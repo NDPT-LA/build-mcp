@@ -1,0 +1,56 @@
+name: build-mcp-compose
+
+x-mcp: &mcp
+  image: build-mcp:local
+  build: .
+  environment:
+    BUILD_MCP_POSTGRES_DSN: postgresql://build_mcp:local-demo-password@postgres:5432/build_mcp
+    BUILD_MCP_REDIS_URL: redis://redis:6379/0
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8765), 2).close()"]
+    interval: 2s
+    timeout: 3s
+    retries: 15
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: build_mcp
+      POSTGRES_USER: build_mcp
+      POSTGRES_PASSWORD: local-demo-password
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "build_mcp", "-d", "build_mcp"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  mcp-a:
+    <<: *mcp
+    command: ["python", "server.py", "--http", "--host", "0.0.0.0", "--allowed-host", "mcp-a:8765"]
+    ports:
+      - "127.0.0.1:${MCP_A_PORT:-18765}:8765"
+
+  mcp-b:
+    <<: *mcp
+    command: ["python", "server.py", "--http", "--host", "0.0.0.0", "--allowed-host", "mcp-b:8765"]
+    ports:
+      - "127.0.0.1:${MCP_B_PORT:-18766}:8765"
+
+volumes:
+  postgres-data:

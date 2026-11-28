@@ -8,6 +8,7 @@ from anyio import CancelScope, to_thread
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.subscriptions import InMemorySubscriptionBus
+from mcp.server.transport_security import TransportSecuritySettings
 
 from access import AccessDenied, AccessStore, Permission
 from channel_access import AuthorizedSubscriptionBus, ChannelAccess
@@ -102,8 +103,13 @@ def create_server(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Start the Build MCP server.")
-    parser.add_argument("--http", action="store_true", help="Share a server on localhost.")
+    parser.add_argument("--http", action="store_true", help="Serve Streamable HTTP.")
+    parser.add_argument("--host", default="127.0.0.1", help="Address to bind for Streamable HTTP.")
     parser.add_argument("--port", type=int, default=8765, help="Port for Streamable HTTP.")
+    parser.add_argument(
+        "--allowed-host", action="append", default=[],
+        help="Additional accepted HTTP Host value. Repeat for multiple names.",
+    )
     add_database_arguments(parser)
     parser.add_argument(
         "--redis-url", default=os.getenv("BUILD_MCP_REDIS_URL"),
@@ -118,6 +124,13 @@ if __name__ == "__main__":
 
         if args.http:
             watch_workflow_parent()
-            mcp.run(transport="streamable-http", host="127.0.0.1", port=args.port)
+            security = TransportSecuritySettings(
+                allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*", *args.allowed_host],
+                allowed_origins=["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"],
+            )
+            mcp.run(
+                transport="streamable-http", host=args.host, port=args.port,
+                transport_security=security,
+            )
         else:
             mcp.run(transport="stdio")

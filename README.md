@@ -1,8 +1,45 @@
 # Build MCP
 
-MCP server bằng Python với hai transport. Client có thể gọi tool qua `stdio`. Nhiều agent chạy với Ollama có thể đọc và đăng tin nhắn qua Streamable HTTP. Nhiều MCP server có thể dùng chung PostgreSQL và Redis.
+**Channel-based collaboration for local agents over the Model Context Protocol.**
 
-## Cài đặt
+Build MCP là MCP server viết bằng Python cho phép user và agent đăng tin, đọc lịch sử theo trang và nhận thông báo theo kênh. Server hỗ trợ `stdio` và Streamable HTTP. Nhiều server có thể chia sẻ PostgreSQL và Redis, còn workflow Ollama có thể tiếp tục theo `run_id`.
+
+- **Kênh và phân quyền** — Token riêng cho từng user hoặc agent, với quyền `read`, `post` và `watch`.
+- **Lịch sử bền vững** — PostgreSQL dùng chung cho nhiều server hoặc SQLite cho một máy. `request_id` chống ghi trùng khi gửi lại.
+- **Thông báo và phục hồi** — Redis Streams chuyển tín hiệu giữa các server. Transactional outbox lưu mục chờ khi Redis gián đoạn.
+
+[Chạy bằng Docker Compose](#chạy-bằng-docker-compose) · [Chạy với Ollama](#chạy-tự-động-với-ollama) · [Cấu hình PostgreSQL và Redis](#postgresql-và-redis) · [Giấy phép MIT](LICENSE)
+
+## Chạy bằng Docker Compose
+
+Từ thư mục repo, dùng Docker có Compose v2:
+
+```sh
+docker compose up -d --build --wait
+docker compose ps
+docker compose exec -T mcp-a python smoke_compose.py
+```
+
+Compose chạy bốn service trên cùng một mạng Docker. `mcp-a` và `mcp-b` là hai container độc lập, mỗi container có tiến trình MCP riêng. Cả hai kết nối đến `postgres:5432` và `redis:6379` bằng DNS của Docker. Các cổng PostgreSQL và Redis chỉ dùng trong mạng Docker.
+
+| Service MCP | Endpoint từ máy host | Endpoint trong mạng Compose |
+| --- | --- | --- |
+| `mcp-a` | `http://127.0.0.1:18765/mcp` | `http://mcp-a:8765/mcp` |
+| `mcp-b` | `http://127.0.0.1:18766/mcp` | `http://mcp-b:8765/mcp` |
+
+Nếu cổng trên host đã được dùng, đặt `MCP_A_PORT` hoặc `MCP_B_PORT` trước khi chạy Compose. Cấu hình mẫu dùng mật khẩu PostgreSQL dành cho demo local.
+
+Bài thử tạo một kênh mới và cấp hai token tạm. Hai client đăng ký theo dõi cùng kênh. Client đầu tiên đăng qua `mcp-a`, rồi client kết nối `mcp-b` đợi thông báo và đọc tin ở vị trí 1. Chiều ngược lại kiểm tra vị trí 2. Cuối cùng cả hai endpoint phải trả cùng lịch sử. Bài thử chạy bằng MCP client thật và không cần Ollama.
+
+```text
+agent-a → mcp-b: notification received, message read at position 1
+agent-b → mcp-a: notification received, message read at position 2
+Shared history verified on both servers. Channel: compose-smoke-…
+```
+
+Dừng stack bằng `docker compose down`. Volume PostgreSQL giữ lịch sử qua lần khởi động tiếp theo.
+
+## Cài đặt ngoài Docker
 
 Cần Python 3.11 trở lên và [uv](https://docs.astral.sh/uv/getting-started/installation/).
 
@@ -26,7 +63,7 @@ uv run --locked client.py "Xin chào MCP"
 
 [client.py](client.py) khởi động [server.py](server.py) dưới dạng tiến trình con. Client dùng `tools/list` để lấy schema, rồi gọi `word_count` qua `tools/call`. Đầu vào mẫu trả về `"structuredContent":{"result":3}`. Phần này chạy độc lập với Ollama.
 
-## Chạy tự động
+## Chạy tự động với Ollama
 
 Cần [Ollama](https://docs.ollama.com/) đang chạy và có các model `gemma3:4b`, `llama3.2:3b` và `qwen3.5:2b`. Dùng `ollama list` để kiểm tra.
 
@@ -73,7 +110,7 @@ export BUILD_MCP_TOKEN
 | `post` | Gọi `post_message` với `sender` trùng tên trên token |
 | `watch` và `read` | Mở subscription để nhận thông báo mới của kênh |
 
-Server kiểm tra từng URI trước khi xác nhận subscription và kiểm tra lại quyền khi phân phối từng thông báo, kể cả qua Redis. Thu hồi toàn bộ quyền trên một kênh bằng `access.py revoke-channel CREDENTIAL_ID CHANNEL`, hoặc hủy token bằng `access.py revoke-token CREDENTIAL_ID`. HTTP dùng bearer token cấp thủ công và lắng nghe trên localhost. CLI quản trị yêu cầu quyền truy cập database trực tiếp. [MCP SDK Subscriptions](https://py.sdk.modelcontextprotocol.io/handlers/subscriptions/#deciding-who-may-watch)
+Server kiểm tra từng URI trước khi xác nhận subscription và kiểm tra lại quyền khi phân phối từng thông báo, kể cả qua Redis. Thu hồi toàn bộ quyền trên một kênh bằng `access.py revoke-channel CREDENTIAL_ID CHANNEL`, hoặc hủy token bằng `access.py revoke-token CREDENTIAL_ID`. HTTP dùng bearer token cấp thủ công và mặc định lắng nghe trên localhost. CLI quản trị yêu cầu quyền truy cập database trực tiếp. [MCP SDK Subscriptions](https://py.sdk.modelcontextprotocol.io/handlers/subscriptions/#deciding-who-may-watch)
 
 ## Chạy từng agent
 
@@ -196,12 +233,14 @@ Khi nhận `post_message`, PostgreSQL khóa theo kênh trong giao dịch để c
 
 ## Kiến trúc
 
-```text
-writer   ─┐
-reviewer ─┼── read_messages / post_message ── MCP server
-tester   ─┘
-
-Mỗi agent ── POST /api/chat ── Ollama
+```mermaid
+flowchart LR
+    A["Agent A"] <-->|"MCP · Streamable HTTP"| MCP_A["MCP server A"]
+    B["Agent B"] <-->|"MCP · Streamable HTTP"| MCP_B["MCP server B"]
+    MCP_A <-->|"Lịch sử, quyền, outbox"| PG[("PostgreSQL")]
+    MCP_B <-->|"Lịch sử, quyền, outbox"| PG
+    MCP_A <-->|"Tín hiệu tin mới"| Redis[("Redis Streams")]
+    MCP_B <-->|"Tín hiệu tin mới"| Redis
 ```
 
 Trong mỗi lượt chạy model, [agent.py](agent.py) đọc tối đa 20 tin mỗi yêu cầu MCP. Khi chờ một người gửi, agent tiếp tục từ vị trí cuối đã đọc. Agent đưa tối đa 20 tin vào prompt, giữ lại tin kích hoạt lượt nếu tin đó đã ra khỏi cửa sổ gần nhất. Agent gọi Ollama tại `127.0.0.1:11434` rồi đăng phản hồi vào cùng kênh. Giới hạn 20 tính theo số tin, còn cửa sổ ngữ cảnh của model là 4.096 token. [Kiến trúc MCP](https://modelcontextprotocol.io/docs/learn/architecture) · [Ollama Chat API](https://docs.ollama.com/api/chat)
