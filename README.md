@@ -102,6 +102,29 @@ Script bật lại `mcp-b`. Tiến trình workflow ban đầu tự tiếp tục 
 
 Với kế hoạch duyệt song song, dùng `python3 tests/smoke_compose_resume.py --parallel`. Bài thử đợi `editor` lưu kết quả rồi ngắt `mcp-b` khi phản hồi của `technical-reviewer` còn đang đi qua proxy. Sau khi MCP quay lại, chỉ `technical-reviewer` và `tester` được khởi chạy lại. Lịch sử cuối có đúng năm tin.
 
+### Tự khởi động lại khi container workflow gặp sự cố
+
+Dùng service `durable-workflow` để Docker tự khởi động lại tiến trình điều phối khi container thoát với lỗi. Tạo một ID mới cho mỗi phiên và khởi động service ở chế độ chạy nền.
+
+```sh
+RUN_ID="$(python3 -c 'from uuid import uuid4; print(uuid4().hex)')"
+MCP_WORKFLOW_ID="$RUN_ID" MCP_WORKFLOW_TASK="Thiết kế CLI ghi chú offline" \
+  docker compose up -d --build durable-workflow
+
+docker compose logs -f durable-workflow
+docker compose run --rm -T workflow --status "$RUN_ID"
+```
+
+Service dùng `plans/parallel-review.toml` theo mặc định. Có thể chọn file đã có trong image bằng `MCP_WORKFLOW_PLAN`. Docker giữ ID trong cấu hình container. Ở lần chạy đầu, workflow lưu đề bài và kế hoạch vào PostgreSQL. Sau khi khởi động lại, tiến trình mới mở cùng ID, đợi quyền điều phối cũ hết hạn, rồi bỏ qua các lượt đã có checkpoint.
+
+Docker thử khởi động lại tối đa 5 lần liên tiếp khi container thoát với lỗi. Khi workflow hoàn thành, container thoát với mã 0. Nếu chủ động dừng bằng `docker compose stop durable-workflow`, dùng `docker compose start durable-workflow` để chạy tiếp cùng phiên. [Chính sách khởi động lại của Docker](https://docs.docker.com/engine/containers/start-containers-automatically/)
+
+Bài thử dưới đây ngắt tiến trình workflow giữa lượt `technical-reviewer`, khi `editor` đã lưu. Bài thử xác nhận Docker tự khởi động lại cùng container, chỉ chạy lại các lượt còn thiếu và giữ đúng năm tin trong PostgreSQL.
+
+```sh
+python3 tests/smoke_compose_workflow_restart.py
+```
+
 ## Cài đặt ngoài Docker
 
 Cần Python 3.11 trở lên và [uv](https://docs.astral.sh/uv/getting-started/installation/).

@@ -11,6 +11,10 @@ from database import Database, as_database
 RUN_LEASE_SECONDS = 10
 
 
+class RunClaimBusy(RuntimeError):
+    """Another coordinator still holds the run lease."""
+
+
 @dataclass(frozen=True)
 class Role:
     name: str
@@ -75,23 +79,34 @@ class RunStore:
         self.database = as_database(source)
 
     def create(self, task: str, roles: tuple[Role, ...]) -> WorkflowRun:
-        run_id = uuid4().hex
+        return self.open_or_create(uuid4().hex, task, roles)
+
+    def open_or_create(self, run_id: str, task: str, roles: tuple[Role, ...]) -> WorkflowRun:
         run = WorkflowRun(run_id, f"ke-hoach-{run_id}", task, roles)
         plan = json.dumps([asdict(role) for role in roles], ensure_ascii=False)
         with self.database.connection() as db:
-            db.execute(
-                "INSERT INTO workflow_runs (id, channel, task, plan) VALUES (?, ?, ?, ?)",
+            inserted = db.execute(
+                """
+                INSERT INTO workflow_runs (id, channel, task, plan) VALUES (?, ?, ?, ?)
+                ON CONFLICT (id) DO NOTHING
+                """,
                 (run.id, run.channel, run.task, plan),
-            )
-        return run
+            ).rowcount
+        return run if inserted else self.get(run_id)
 
     def get(self, run_id: str) -> WorkflowRun:
+        run = self.find(run_id)
+        if run is None:
+            raise RuntimeError(f"Không tìm thấy workflow {run_id}. Hãy kiểm tra run_id và cấu hình cơ sở dữ liệu.")
+        return run
+
+    def find(self, run_id: str) -> WorkflowRun | None:
         with self.database.connection() as db:
             row = db.execute(
                 "SELECT channel, task, plan FROM workflow_runs WHERE id = ?", (run_id,)
             ).fetchone()
         if row is None:
-            raise RuntimeError(f"Không tìm thấy workflow {run_id}. Hãy kiểm tra run_id và cấu hình cơ sở dữ liệu.")
+            return None
         channel, task, plan = row
         roles = []
         for entry in json.loads(plan):
@@ -167,7 +182,7 @@ class RunStore:
                 (token, now + RUN_LEASE_SECONDS, run_id, now),
             ).rowcount
         if not updated:
-            raise RuntimeError(f"Workflow {run_id} đang được một tiến trình khác điều phối.")
+            raise RunClaimBusy(f"Workflow {run_id} đang được một tiến trình khác điều phối.")
         return token
 
     def renew(self, run_id: str, token: str) -> bool:

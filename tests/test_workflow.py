@@ -9,6 +9,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from uuid import uuid4
 
 from agent import MCPConnectionLost, call_tool, connect_mcp, read_history
 from runs import RUN_LEASE_SECONDS, RunStore, load_plan
@@ -137,6 +138,26 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                 role["after"] = role["after"][0]
             db.execute("UPDATE workflow_runs SET plan = ? WHERE id = ?", (json.dumps(stored), run.id))
         self.assertEqual(store.get(run.id), run)
+
+    async def test_stable_run_id_reuses_the_original_plan_and_completed_steps(self):
+        store = RunStore(self.db_path)
+        run_id = uuid4().hex
+        run = store.open_or_create(run_id, "Task", self.roles)
+        self.assertEqual(store.open_or_create(run_id, "Task", self.roles[:1]), run)
+        messages = MessageStore(self.db_path)
+        for sender in ("user", *(role.name for role in self.roles)):
+            messages.append(run.channel, sender, "Saved reply", request_id=run.request_id(sender))
+
+        with patch("workflow.run_agent") as worker, redirect_stdout(io.StringIO()):
+            await run_workflow(
+                run.task, 8766, self.db_path, run_id=run_id,
+                plan=self.db_path.with_name("unavailable.toml"),
+            )
+            worker.assert_not_awaited()
+        self.assertEqual(store.status(run)["status"], "completed")
+        self.assertEqual(messages.last_position(run.channel), 4)
+        with self.assertRaisesRegex(RuntimeError, "different task"):
+            await run_workflow("Different task", 8766, self.db_path, run_id=run_id)
 
     def test_plan_rejects_unknown_dependencies_and_cycles(self):
         plan = self.db_path.with_suffix(".toml")

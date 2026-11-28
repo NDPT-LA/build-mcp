@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import socket
 import sys
 from collections.abc import AsyncIterator
@@ -10,7 +11,7 @@ from pathlib import Path
 
 from access import AccessStore, Permission
 from agent import MCP_UNAVAILABLE_EXIT, MCPConnectionLost, call_tool, connect_mcp, iter_messages, run_cli
-from runs import RUN_LEASE_SECONDS, Role, RunStore, WorkflowRun, load_plan
+from runs import RUN_LEASE_SECONDS, Role, RunClaimBusy, RunStore, WorkflowRun, load_plan
 from database import POSTGRES_ENV, Database, add_database_arguments, database_from_args
 
 ROOT = Path(__file__).resolve().parent
@@ -108,6 +109,21 @@ async def keep_claim(store: RunStore, run_id: str, token: str) -> None:
             raise RuntimeError(f"Workflow {run_id} đã mất quyền điều phối.")
 
 
+async def claim_run(store: RunStore, run: WorkflowRun, *, wait: bool) -> str | None:
+    reported = False
+    while store.status(run)["status"] != "completed":
+        try:
+            return store.claim(run.id)
+        except RunClaimBusy:
+            if not wait:
+                raise
+            if not reported:
+                print(f"Waiting for previous coordinator lease for run {run.id}.", flush=True)
+                reported = True
+            await asyncio.sleep(1)
+    return None
+
+
 async def execute_run(
     run: WorkflowRun, completed: set[str], mcp_urls: list[str], database: Database
 ) -> None:
@@ -199,6 +215,7 @@ async def run_workflow(
     task: str | None, port: int, db_path: Database | Path, *,
     peer_port: int | None = None, redis_url: str | None = None, resume: str | None = None,
     mcp_urls: list[str] | None = None, recovery_timeout: int = 0, plan: Path | None = None,
+    run_id: str | None = None,
 ) -> None:
     if mcp_urls and peer_port is not None:
         raise RuntimeError("Existing MCP endpoints cannot be combined with --peer-port.")
@@ -206,20 +223,28 @@ async def run_workflow(
         raise RuntimeError("A second MCP server requires Redis and a different port.")
 
     store = RunStore(db_path)
-    if resume is None:
+    if resume is not None:
+        run = store.get(resume)
+    elif run_id is not None:
+        run = store.find(run_id)
+        if run is None:
+            if task is None or not task.strip():
+                raise RuntimeError("Workflow task must be non-empty for a new run.")
+            run = store.open_or_create(run_id, task, load_plan(plan or DEFAULT_PLAN))
+        if task is not None and run.task != task:
+            raise RuntimeError(f"Workflow {run_id} already exists with a different task.")
+    else:
         if task is None or not task.strip():
             raise RuntimeError("Workflow task must be non-empty.")
         run = store.create(task, load_plan(plan or DEFAULT_PLAN))
-    else:
-        run = store.get(resume)
     print(f"Run ID: {run.id}", flush=True)
     print(f"Kênh workflow: {run.channel}", flush=True)
 
-    if store.status(run)["status"] == "completed":
+    token = await claim_run(store, run, wait=run_id is not None)
+    if token is None:
         print("Workflow đã hoàn thành.")
         return
 
-    token = store.claim(run.id)
     failure = None
     try:
         async with asyncio.TaskGroup() as supervisor, AsyncExitStack() as local_servers:
@@ -257,7 +282,7 @@ async def main(args: argparse.Namespace) -> None:
         await run_workflow(
             args.task, args.port or 8766, database, peer_port=args.peer_port, redis_url=args.redis_url,
             resume=args.resume, mcp_urls=args.mcp_url, recovery_timeout=args.recovery_timeout,
-            plan=args.plan,
+            plan=args.plan, run_id=args.run_id,
         )
 
 
@@ -267,6 +292,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--resume", metavar="RUN_ID", help="Continue an existing workflow.")
     mode.add_argument("--status", metavar="RUN_ID", help="Show the state of an existing workflow.")
+    mode.add_argument("--run-id", metavar="RUN_ID", help="Create or continue a run with a stable UUID hex ID.")
     parser.add_argument("--plan", type=Path, help="TOML roles file for a new run (default: plans/default.toml).")
     endpoints = parser.add_mutually_exclusive_group()
     endpoints.add_argument("--port", type=int, help="Port for a local MCP server (default: 8766).")
@@ -284,8 +310,10 @@ if __name__ == "__main__":
             parser.error("task cannot be used with --resume or --status")
         if args.plan is not None:
             parser.error("--plan is only used to create a new run")
-    elif args.task is None or not args.task.strip():
+    elif args.run_id is None and (args.task is None or not args.task.strip()):
         parser.error("provide a task, --resume RUN_ID, or --status RUN_ID")
+    if args.run_id is not None and not re.fullmatch(r"[0-9a-f]{32}", args.run_id):
+        parser.error("--run-id requires 32 lowercase hexadecimal characters")
     if args.port is not None and not 1 <= args.port <= 65535:
         parser.error("port must be between 1 and 65535")
 

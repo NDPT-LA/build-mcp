@@ -18,10 +18,10 @@ REVIEWER_MODEL = "llama3.2:3b"
 TASK = "Thiết kế CLI ghi chú offline và kiểm thử trường hợp trùng tiêu đề."
 
 
-def compose(*args, input_text=None):
+def compose(*args, input_text=None, env=None):
     result = subprocess.run(
         ["docker", "compose", *args], cwd=ROOT, input=input_text, capture_output=True,
-        text=True, timeout=360,
+        text=True, timeout=360, env=env,
     )
     if result.returncode:
         raise RuntimeError(f"docker compose {' '.join(args)} failed:\n{result.stdout}{result.stderr}")
@@ -33,8 +33,13 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def stop_mcp_b():
+    print("Ollama streamed the first reviewer text. Stopping mcp-b.", flush=True)
+    compose("kill", "-s", "SIGKILL", "mcp-b")
+
+
 @contextmanager
-def interrupt_on_reviewer(before_cut):
+def interrupt_on_reviewer(before_cut, cut=stop_mcp_b):
     interrupted = Event()
     reviewer_replied = Event()
 
@@ -66,7 +71,10 @@ def interrupt_on_reviewer(before_cut):
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                return
             if is_reviewer and status == 200:
                 reviewer_replied.set()
 
@@ -78,8 +86,7 @@ def interrupt_on_reviewer(before_cut):
                     if not chunk.get("done") and not interrupted.is_set():
                         before_cut()
                         interrupted.set()
-                        print("Ollama streamed the first reviewer text. Stopping mcp-b.", flush=True)
-                        compose("kill", "-s", "SIGKILL", "mcp-b")
+                        cut()
                     content.append(fragment)
                 if chunk.get("done"):
                     chunk["message"]["content"] = "".join(content)
@@ -132,13 +139,10 @@ def wait_for_recovery(process, log_path):
     raise RuntimeError(f"Workflow did not wait for MCP recovery:\n{log_path.read_text(encoding='utf-8')}")
 
 
-def wait_for_editor(log_path):
-    log = log_path.read_text(encoding="utf-8")
-    run_id = re.search(r"^Run ID: ([0-9a-f]{32})$", log, re.MULTILINE)
-    require(run_id, "Could not identify the run waiting for editor.")
+def wait_for_editor(run_id):
     deadline = monotonic() + 60
     while monotonic() < deadline:
-        if any(row["sender"] == "editor" for row in history(f"ke-hoach-{run_id[1]}")):
+        if any(row["sender"] == "editor" for row in history(f"ke-hoach-{run_id}")):
             print("Editor committed while the reviewer reply was still in flight.", flush=True)
             return
         sleep(0.3)
@@ -160,7 +164,10 @@ def main():
 
         def before_cut():
             if args.parallel:
-                wait_for_editor(log_path)
+                log = log_path.read_text(encoding="utf-8")
+                run_id = re.search(r"^Run ID: ([0-9a-f]{32})$", log, re.MULTILINE)
+                require(run_id, "Could not identify the run waiting for editor.")
+                wait_for_editor(run_id[1])
 
         with (
             interrupt_on_reviewer(before_cut) as (url, interrupted, reviewer_replied),

@@ -19,6 +19,28 @@ x-mcp: &mcp
     timeout: 3s
     retries: 15
 
+x-workflow: &workflow
+  image: build-mcp:local
+  build: .
+  init: true
+  environment:
+    BUILD_MCP_POSTGRES_DSN: *postgres-dsn
+    BUILD_MCP_OLLAMA_URL: ${BUILD_MCP_OLLAMA_URL:-http://host.docker.internal:11434}
+  depends_on:
+    mcp-a:
+      condition: service_healthy
+    mcp-b:
+      condition: service_healthy
+  entrypoint:
+    - python
+    - workflow.py
+    - --mcp-url
+    - http://mcp-a:8765/mcp
+    - --mcp-url
+    - http://mcp-b:8765/mcp
+    - --recovery-timeout
+    - "${MCP_RECOVERY_TIMEOUT:--1}"
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -55,27 +77,20 @@ services:
       - "127.0.0.1:${MCP_B_PORT:-18766}:8765"
 
   workflow:
+    <<: *workflow
     profiles: [workflow]
-    image: build-mcp:local
-    build: .
-    init: true
-    environment:
-      BUILD_MCP_POSTGRES_DSN: *postgres-dsn
-      BUILD_MCP_OLLAMA_URL: ${BUILD_MCP_OLLAMA_URL:-http://host.docker.internal:11434}
-    depends_on:
-      mcp-a:
-        condition: service_healthy
-      mcp-b:
-        condition: service_healthy
-    entrypoint:
-      - python
-      - workflow.py
-      - --mcp-url
-      - http://mcp-a:8765/mcp
-      - --mcp-url
-      - http://mcp-b:8765/mcp
-      - --recovery-timeout
-      - "${MCP_RECOVERY_TIMEOUT:--1}"
+
+  durable-workflow:
+    <<: *workflow
+    profiles: [durable-workflow]
+    restart: "on-failure:5"
+    command:
+      - --run-id
+      - "${MCP_WORKFLOW_ID:-}"
+      - --plan
+      - "${MCP_WORKFLOW_PLAN:-plans/parallel-review.toml}"
+      - --
+      - "${MCP_WORKFLOW_TASK:-}"
 
 volumes:
   postgres-data:
