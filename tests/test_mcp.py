@@ -13,8 +13,10 @@ from unittest.mock import patch
 from mcp.client import Client
 from mcp.client.stdio import StdioServerParameters
 from mcp.client.subscriptions import ResourceUpdated, SubscriptionLost
+from mcp.shared.exceptions import MCPError
 
-from agent import CONTEXT_MESSAGES, PAGE_SIZE, read_history, read_message_page
+from access import AccessStore, Permission
+from agent import CONTEXT_MESSAGES, PAGE_SIZE, connect_mcp, read_history, read_message_page
 from channel_resource import channel_uri
 from workflow import stop, wait_until_listening
 
@@ -26,10 +28,22 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.db_path = Path(self.enterContext(TemporaryDirectory())) / "history.sqlite3"
 
-    def connect(self):
+    def credential(self, name, *, db_path=None, channels=("alpha", "beta", "Nhóm A / B"),
+                   permissions=Permission.READ | Permission.POST | Permission.WATCH):
+        store = AccessStore(db_path or self.db_path)
+        credential = store.issue(name, "user" if name in ("user", "alice") else "agent")
+        for channel in channels:
+            store.grant(credential.id, channel, permissions)
+        return credential
+
+    def http_client(self, url, name="writer", *, db_path=None):
+        return connect_mcp(url, self.credential(name, db_path=db_path).token)
+
+    def connect(self, name="writer"):
         return Client(
             StdioServerParameters(
-                command=sys.executable, args=[str(SERVER), "--db", str(self.db_path)]
+                command=sys.executable, args=[str(SERVER), "--db", str(self.db_path)],
+                env={"BUILD_MCP_TOKEN": self.credential(name).token},
             ),
             read_timeout_seconds=10,
         )
@@ -131,7 +145,7 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
             expected = [{"sender": "writer", "text": str(index)} for index in range(1, 6)]
             for message in expected:
                 await self.call(client, "post_message", channel="alpha", **message)
-            await self.call(client, "post_message", channel="beta", sender="reviewer", text="Other")
+            await self.call(client, "post_message", channel="beta", sender="writer", text="Other")
 
             first = await self.call(client, "read_messages", channel="alpha", after=0, limit=2)
             second = await self.call(client, "read_messages", channel="alpha", after=2, limit=2)
@@ -152,12 +166,13 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(next(iter(arguments)), result.content[0].text)
 
     async def test_agent_reads_multiple_pages_and_bounds_prompt_history(self):
-        async with self.connect() as client:
+        async with self.connect() as client, self.connect("other") as other:
             total = PAGE_SIZE * 2 + 3
             for index in range(1, total + 1):
                 sender = "writer" if index == 1 else "other"
                 await self.call(
-                    client, "post_message", channel="alpha", sender=sender, text=str(index)
+                    client if sender == "writer" else other,
+                    "post_message", channel="alpha", sender=sender, text=str(index),
                 )
 
             with patch("agent.read_message_page", wraps=read_message_page) as read_page:
@@ -174,7 +189,7 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_resource_notification_follows_committed_write(self):
         channel = "Nhóm A / B"
         uri = channel_uri(channel)
-        async with self.http_server() as url, Client(url) as reader, Client(url) as writer:
+        async with self.http_server() as url, self.http_client(url) as reader, self.http_client(url) as writer:
             async with reader.listen(resource_subscriptions=[uri]) as subscription:
                 self.assertEqual(subscription.honored.resource_subscriptions, [uri])
                 initial = await reader.read_resource(uri)
@@ -198,8 +213,9 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     )
 
     async def test_waiting_agent_reads_only_after_its_channel_updates(self):
-        async with self.http_server() as url, Client(url) as reader, Client(url) as writer:
-            await self.call(writer, "post_message", channel="alpha", sender="user", text="Brief")
+        async with self.http_server() as url, self.http_client(url) as reader, self.http_client(url) as writer:
+            async with self.http_client(url, "user") as user:
+                await self.call(user, "post_message", channel="alpha", sender="user", text="Brief")
             first_page_read = asyncio.Event()
 
             async def record_page(*args):
@@ -235,8 +251,9 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
             async def __anext__(self):
                 raise SubscriptionLost("Simulated connection drop")
 
-        async with self.http_server() as url, Client(url) as reader, Client(url) as writer:
-            await self.call(writer, "post_message", channel="alpha", sender="user", text="Brief")
+        async with self.http_server() as url, self.http_client(url) as reader, self.http_client(url) as writer:
+            async with self.http_client(url, "user") as user:
+                await self.call(user, "post_message", channel="alpha", sender="user", text="Brief")
             real_listen = reader.listen
             attempts = 0
 
@@ -264,8 +281,9 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([message["text"] for message in recent], ["Brief", "Missed event"])
 
     async def test_agent_receives_message_posted_during_initial_read(self):
-        async with self.http_server() as url, Client(url) as reader, Client(url) as writer:
-            await self.call(writer, "post_message", channel="alpha", sender="user", text="Brief")
+        async with self.http_server() as url, self.http_client(url) as reader, self.http_client(url) as writer:
+            async with self.http_client(url, "user") as user:
+                await self.call(user, "post_message", channel="alpha", sender="user", text="Brief")
 
             async def post_during_snapshot(client, channel, after, limit):
                 page = await read_message_page(client, channel, after, limit)
@@ -289,8 +307,8 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
         async with (
             self.http_server(redis_url=TEST_REDIS_URL) as first_url,
             self.http_server(redis_url=TEST_REDIS_URL) as second_url,
-            Client(first_url) as first,
-            Client(second_url) as second,
+            self.http_client(first_url) as first,
+            self.http_client(second_url, "reviewer") as second,
             first.listen(resource_subscriptions=[uri]) as first_events,
             second.listen(resource_subscriptions=[uri]) as second_events,
         ):
@@ -327,8 +345,8 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
         async with (
             self.http_server(redis_url=TEST_REDIS_URL) as first_url,
             self.http_server(redis_url=TEST_REDIS_URL, db_path=self.db_path.with_name("other.sqlite3")) as second_url,
-            Client(first_url) as first,
-            Client(second_url) as second,
+            self.http_client(first_url) as first,
+            self.http_client(second_url, db_path=self.db_path.with_name("other.sqlite3")) as second,
             second.listen(resource_subscriptions=[uri]) as events,
         ):
             await self.call(first, "post_message", channel="alpha", sender="writer", text="Private")
@@ -342,14 +360,14 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
             unavailable.bind(("127.0.0.1", 0))
             redis_url = f"redis://127.0.0.1:{unavailable.getsockname()[1]}/0"
 
-            async with self.http_server(redis_url=redis_url) as url, Client(url) as client:
+            async with self.http_server(redis_url=redis_url) as url, self.http_client(url) as client:
                 async with asyncio.timeout(3):
                     position = await self.call(
                         client, "post_message", channel="alpha", sender="writer", text="Offline"
                     )
                 self.assertEqual(position, 1)
 
-            async with self.http_server(redis_url=redis_url) as url, Client(url) as client:
+            async with self.http_server(redis_url=redis_url) as url, self.http_client(url) as client:
                 self.assertEqual(
                     await self.call(client, "read_messages", channel="alpha"),
                     [{"sender": "writer", "text": "Offline"}],
@@ -391,7 +409,108 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
             blank = await client.call_tool("post_message", {**arguments, "request_id": " "})
             self.assertTrue(blank.is_error)
             self.assertIn("request_id must be non-empty", blank.content[0].text)
-            self.assertEqual(await self.call(client, "post_message",
-                                             **{**arguments, "sender": "reviewer"}), 2)
+            async with self.connect("reviewer") as reviewer:
+                self.assertEqual(await self.call(reviewer, "post_message",
+                                                 **{**arguments, "sender": "reviewer"}), 2)
             self.assertEqual(await self.call(client, "post_message",
                                              **{**arguments, "channel": "beta"}), 1)
+
+    async def test_http_channel_access_checks_identity_and_each_permission(self):
+        uri = channel_uri("alpha")
+        user = self.credential("alice", channels=("alpha",), permissions=Permission.READ | Permission.WATCH)
+        writer = self.credential("writer", channels=("alpha",), permissions=Permission.POST)
+        watch_only = self.credential("other", channels=("alpha",), permissions=Permission.WATCH)
+        read_only = self.credential("viewer", channels=("alpha",), permissions=Permission.READ)
+
+        async with self.http_server() as url:
+            for token in (None, "invalid-token"):
+                async with connect_mcp(url, token) as anonymous:
+                    read = await anonymous.call_tool("read_messages", {"channel": "alpha"})
+                    self.assertTrue(read.is_error)
+                    self.assertIn("valid Build MCP token", read.content[0].text)
+                    unauthenticated_post = await anonymous.call_tool("post_message", {
+                        "channel": "alpha", "sender": "writer", "text": "No token",
+                    })
+                    self.assertTrue(unauthenticated_post.is_error)
+                    with self.assertRaisesRegex(MCPError, "valid Build MCP token"):
+                        async with anonymous.listen(resource_subscriptions=[uri]):
+                            self.fail("Unauthenticated stream opened")
+
+            async with (
+                connect_mcp(url, user.token) as reader,
+                connect_mcp(url, writer.token) as poster,
+                connect_mcp(url, watch_only.token) as other,
+                connect_mcp(url, read_only.token) as viewer,
+            ):
+                for client, uris in (
+                    (reader, [uri, channel_uri("beta")]),
+                    (poster, [uri]),
+                    (other, [uri]),
+                    (viewer, [uri]),
+                ):
+                    with self.assertRaisesRegex(MCPError, "Permission denied"):
+                        async with client.listen(resource_subscriptions=uris):
+                            self.fail("Unauthorized subscription was acknowledged")
+
+                async with reader.listen(resource_subscriptions=[uri]) as updates:
+                    for client, channel, sender, error in (
+                        (poster, "alpha", "alice", "match the token identity"),
+                        (poster, "beta", "writer", "Permission denied"),
+                        (reader, "alpha", "alice", "Permission denied"),
+                    ):
+                        rejected = await client.call_tool("post_message", {
+                            "channel": channel, "sender": sender, "text": "Denied",
+                        })
+                        self.assertTrue(rejected.is_error)
+                        self.assertIn(error, rejected.content[0].text)
+                    self.assertEqual(await self.call(
+                        poster, "post_message", channel="alpha", sender="writer", text="Allowed"
+                    ), 1)
+                    async with asyncio.timeout(5):
+                        self.assertEqual(await anext(updates), ResourceUpdated(uri=uri))
+
+                for client, channel in ((poster, "alpha"), (reader, "beta"), (other, "alpha")):
+                    self.assertTrue((await client.call_tool("read_messages", {"channel": channel})).is_error)
+                    with self.assertRaisesRegex(MCPError, "Permission denied"):
+                        await client.read_resource(channel_uri(channel))
+                self.assertEqual(await self.call(reader, "read_messages", channel="alpha"), [
+                    {"sender": "writer", "text": "Allowed"}
+                ])
+
+    async def test_stdio_channel_access_requires_the_process_token(self):
+        params = StdioServerParameters(
+            command=sys.executable, args=[str(SERVER), "--db", str(self.db_path)],
+            env={"BUILD_MCP_TOKEN": ""},
+        )
+        async with Client(params) as unauthenticated:
+            result = await unauthenticated.call_tool("read_messages", {"channel": "alpha"})
+            self.assertTrue(result.is_error)
+            self.assertEqual(await self.call(unauthenticated, "word_count", text="Xin chào"), 2)
+
+    @unittest.skipUnless(TEST_REDIS_URL, "Set BUILD_MCP_TEST_REDIS_URL to run Redis integration tests")
+    async def test_redis_checks_revocation_on_already_open_streams(self):
+        revoked = self.credential("alice", channels=("alpha",), permissions=Permission.READ | Permission.WATCH)
+        control = self.credential("reviewer", channels=("alpha",), permissions=Permission.READ | Permission.WATCH)
+        uri = channel_uri("alpha")
+        async with (
+            self.http_server(redis_url=TEST_REDIS_URL) as a,
+            self.http_server(redis_url=TEST_REDIS_URL) as b,
+            self.http_client(a) as writer,
+            connect_mcp(b, revoked.token) as listener,
+            connect_mcp(b, control.token) as control_listener,
+            listener.listen(resource_subscriptions=[uri]) as updates,
+            control_listener.listen(resource_subscriptions=[uri]) as control_updates,
+        ):
+            async with asyncio.timeout(5):
+                await self.call(writer, "post_message", channel="alpha", sender="writer", text="Before")
+                self.assertEqual(await anext(updates), ResourceUpdated(uri=uri))
+                self.assertEqual(await anext(control_updates), ResourceUpdated(uri=uri))
+                AccessStore(self.db_path).revoke_channel(revoked.id, "alpha")
+                await self.call(writer, "post_message", channel="alpha", sender="writer", text="After")
+                self.assertEqual(await anext(control_updates), ResourceUpdated(uri=uri))
+
+            with self.assertRaises(TimeoutError):
+                async with asyncio.timeout(0.5):
+                    await anext(updates)
+            after_revoke = await listener.call_tool("read_messages", {"channel": "alpha"})
+            self.assertTrue(after_revoke.is_error)

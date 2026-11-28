@@ -8,9 +8,8 @@ from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
-from mcp.client import Client
-
-from agent import call_tool, iter_messages, run_cli
+from access import AccessStore, Permission
+from agent import call_tool, connect_mcp, iter_messages, run_cli
 from runs import RUN_LEASE_SECONDS, Role, RunStore, WorkflowRun
 from storage import DEFAULT_DB_PATH
 
@@ -63,13 +62,13 @@ async def wait_until_listening(server: asyncio.subprocess.Process, port: int) ->
     raise RuntimeError(f"MCP server did not start on port {port}.")
 
 
-async def run_agent(port: int, run: WorkflowRun, role: Role) -> None:
+async def run_agent(port: int, run: WorkflowRun, role: Role, token: str) -> None:
     process = await asyncio.create_subprocess_exec(
         sys.executable, str(ROOT / "agent.py"), "--mcp-port", str(port),
         "run", run.channel, role.name, "--model", role.model,
         "--instruction", role.instruction, "--after", role.after,
         "--request-id", run.request_id(role.name),
-        env={**os.environ, "BUILD_MCP_WATCH_PARENT": "1"},
+        env={**os.environ, "BUILD_MCP_WATCH_PARENT": "1", "BUILD_MCP_TOKEN": token},
         stdin=asyncio.subprocess.PIPE,
     )
     print(f"[{role.name}] Worker PID {process.pid}", flush=True)
@@ -121,13 +120,21 @@ async def keep_claim(store: RunStore, run_id: str, token: str) -> None:
 async def execute_run(
     run: WorkflowRun, completed: set[str], ports: list[int], db_path: Path, redis_url: str | None
 ) -> None:
-    async with AsyncExitStack() as servers:
+    access = AccessStore(db_path)
+    async with AsyncExitStack() as resources:
+        def issue_run_token(name: str, kind: str, permissions: Permission) -> str:
+            credential = access.issue(name, kind, ttl_seconds=900)
+            resources.callback(access.revoke_token, credential.id)
+            access.grant(credential.id, run.channel, permissions)
+            return credential.token
+
         for server_port in ports:
-            server = await servers.enter_async_context(start_server(server_port, db_path, redis_url))
+            server = await resources.enter_async_context(start_server(server_port, db_path, redis_url))
             if len(ports) > 1:
                 print(f"MCP server PID {server.pid}: http://127.0.0.1:{server_port}/mcp", flush=True)
 
-        async with Client(f"http://127.0.0.1:{ports[0]}/mcp", read_timeout_seconds=10) as client:
+        user_token = issue_run_token("user", "user", Permission.READ | Permission.POST)
+        async with connect_mcp(f"http://127.0.0.1:{ports[0]}/mcp", user_token) as client:
             async with asyncio.TaskGroup() as workers:
                 for index, role in enumerate(run.roles):
                     if role.name in completed:
@@ -135,7 +142,10 @@ async def execute_run(
                     agent_port = ports[index % len(ports)]
                     if len(ports) > 1:
                         print(f"[{role.name}] MCP port {agent_port}", flush=True)
-                    workers.create_task(run_agent(agent_port, run, role))
+                    token = issue_run_token(
+                        role.name, "agent", Permission.READ | Permission.POST | Permission.WATCH
+                    )
+                    workers.create_task(run_agent(agent_port, run, role, token))
 
                 if "user" not in completed:
                     await call_tool(client, "post_message", {

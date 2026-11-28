@@ -1,12 +1,15 @@
 import argparse
 import asyncio
 import json
+import os
 from collections import deque
 from collections.abc import AsyncIterator
-from contextlib import aclosing, closing
+from contextlib import aclosing, asynccontextmanager, closing
 from http.client import HTTPConnection
 
+from httpx2 import AsyncClient, Timeout
 from mcp.client import Client
+from mcp.client.streamable_http import streamable_http_client
 from mcp.client.subscriptions import ResourceUpdated, SubscriptionLost
 from mcp.shared.exceptions import MCPError
 
@@ -51,6 +54,15 @@ def generate_reply(model: str, instruction: str, history: list[dict[str, str]]) 
     if not reply:
         raise RuntimeError(f"Ollama model {model} returned an empty reply.")
     return reply
+
+
+@asynccontextmanager
+async def connect_mcp(url: str, token: str | None) -> AsyncIterator[Client]:
+    headers = {"Authorization": f"Bearer {token}"} if token else None
+    async with AsyncClient(headers=headers, trust_env=False, timeout=Timeout(5.0, read=None)) as http:
+        transport = streamable_http_client(url, http_client=http)
+        async with Client(transport, read_timeout_seconds=10) as client:
+            yield client
 
 
 async def call_tool(client: Client, name: str, arguments: dict[str, str | int]):
@@ -133,7 +145,10 @@ async def read_history(
 
 async def main(args: argparse.Namespace) -> None:
     url = f"http://127.0.0.1:{args.mcp_port}/mcp"
-    async with Client(url, read_timeout_seconds=10) as client:
+    token = os.getenv("BUILD_MCP_TOKEN")
+    if not token:
+        raise RuntimeError("Set BUILD_MCP_TOKEN to a token with access to the channel.")
+    async with connect_mcp(url, token) as client:
         if args.command == "history":
             if args.limit is None:
                 history = [

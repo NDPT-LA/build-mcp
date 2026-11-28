@@ -7,6 +7,10 @@ from pathlib import Path
 from anyio import CancelScope, to_thread
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.subscriptions import InMemorySubscriptionBus
+
+from access import AccessDenied, AccessStore, Permission
+from channel_access import AuthorizedSubscriptionBus, ChannelAccess
 
 from channel_resource import CHANNEL_RESOURCE, channel_uri
 from redis_bus import RedisSubscriptionBus
@@ -14,12 +18,16 @@ from storage import DEFAULT_DB_PATH, Message, MessageStore, MessageWrite, Reques
 from supervisor import watch_workflow_parent
 
 
-def create_server(store: MessageStore, redis_url: str | None = None) -> MCPServer:
-    bus = RedisSubscriptionBus(redis_url, store) if redis_url else None
-    if bus is None:
-        mcp = MCPServer("build-mcp")
-    else:
-        mcp = MCPServer("build-mcp", subscriptions=bus, lifespan=bus.lifespan)
+def create_server(
+    store: MessageStore, redis_url: str | None = None, *, stdio_token: str | None = None
+) -> MCPServer:
+    access = ChannelAccess(AccessStore(store.db_path), stdio_token)
+    redis_bus = RedisSubscriptionBus(redis_url, store) if redis_url else None
+    bus = AuthorizedSubscriptionBus(redis_bus or InMemorySubscriptionBus(), access)
+    mcp = MCPServer(
+        "build-mcp", subscriptions=bus, middleware=[access.gate_request],
+        lifespan=redis_bus.lifespan if redis_bus is not None else None,
+    )
 
     @mcp.tool()
     def word_count(text: str) -> int:
@@ -44,9 +52,16 @@ def create_server(store: MessageStore, redis_url: str | None = None) -> MCPServe
         if request_id is not None and not request_id.strip():
             raise ToolError("request_id must be non-empty.")
 
+        try:
+            name = await access.require(ctx.headers, channel, Permission.POST)
+        except AccessDenied as error:
+            raise ToolError(str(error)) from error
+        if sender != name:
+            raise ToolError("sender must match the token identity.")
+
         def append() -> MessageWrite:
             return store.append(
-                channel, sender, text, request_id=request_id, notify_via_redis=bus is not None
+                channel, sender, text, request_id=request_id, notify_via_redis=redis_bus is not None
             )
 
         # Finish the local write and signal the relay even if the caller disconnects.
@@ -56,15 +71,15 @@ def create_server(store: MessageStore, redis_url: str | None = None) -> MCPServe
             except RequestConflict as error:
                 raise ToolError(str(error)) from error
             if result.created:
-                if bus is None:
+                if redis_bus is None:
                     await ctx.notify_resource_updated(channel_uri(channel))
                 else:
-                    bus.wake_outbox()
+                    redis_bus.wake_outbox()
         return result.position
 
     @mcp.tool()
     async def read_messages(
-        channel: str, after: int = 0, limit: int | None = None
+        channel: str, ctx: Context, after: int = 0, limit: int | None = None
     ) -> list[Message]:
         """Read messages in posting order after the given position (exclusive).
 
@@ -76,6 +91,10 @@ def create_server(store: MessageStore, redis_url: str | None = None) -> MCPServe
         if limit is not None and not 1 <= limit <= 100:
             raise ToolError("limit must be between 1 and 100.")
 
+        try:
+            await access.require(ctx.headers, channel, Permission.READ)
+        except AccessDenied as error:
+            raise ToolError(str(error)) from error
         return await asyncio.to_thread(store.read, channel, after, limit)
 
     return mcp
@@ -91,7 +110,10 @@ if __name__ == "__main__":
         help="Redis URL for sharing notifications between MCP processes.",
     )
     args = parser.parse_args()
-    mcp = create_server(MessageStore(args.db), args.redis_url)
+    mcp = create_server(
+        MessageStore(args.db), args.redis_url,
+        stdio_token=None if args.http else os.getenv("BUILD_MCP_TOKEN"),
+    )
 
     if args.http:
         watch_workflow_parent()

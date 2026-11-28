@@ -4,4 +4,4 @@ version = "0.2.0"
 description = "Build MCP"
 license = "MIT"
 requires-python = ">=3.11"
-dependencies = ["anyio>=4,<5", "mcp>=2.3,<3", "redis>=7,<9"]
+dependencies = ["anyio>=4,<5", "httpx2>=2.16,<3", "mcp>=2.3,<3", "redis>=7,<9"]

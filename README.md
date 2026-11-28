@@ -16,7 +16,7 @@ uv sync --locked
 uv run --locked python -m unittest discover -s tests -v
 ```
 
-Các test mở server thật qua `stdio` và Streamable HTTP với file SQLite tạm. Bộ test kiểm tra hợp đồng tool, lịch sử sau khi khởi động lại, phân trang, thông báo theo kênh và phục hồi hàng đợi thông báo.
+Các test mở server thật qua `stdio` và Streamable HTTP với file SQLite tạm. Bộ test kiểm tra hợp đồng tool, lịch sử, phân trang, phục hồi hàng đợi thông báo và phân quyền theo kênh.
 
 ## Gọi tool qua stdio
 
@@ -47,9 +47,33 @@ uv run --locked workflow.py --resume RUN_ID
 
 `--status` đọc SQLite trực tiếp và in JSON gồm trạng thái, `next_agent`, vị trí các tin đã hoàn thành và lỗi lần chạy gần nhất nếu phiên đang lỗi. Lệnh này chạy khi MCP server và Ollama đã tắt. Khi dùng `--db`, cả ba thao tác tạo, xem và tiếp tục phải dùng cùng file SQLite.
 
-Mỗi lượt có một `request_id` cố định theo `run_id` và vai trò. Khi tiếp tục, workflow chỉ khởi động những agent chưa lưu kết quả. Một lượt Ollama đang dở được chạy lại; kết quả đã lưu được dùng lại. Nếu dùng hai tiến trình MCP, truyền lại `--peer-port` và cấu hình Redis khi tiếp tục.
+Mỗi lượt có một `request_id` cố định theo `run_id` và vai trò. Mỗi lần chạy hoặc tiếp tục, workflow cấp cho user và từng agent một token tạm thời chỉ dùng được trên kênh của phiên. Workflow thu hồi các token khi kết thúc. Token có thời hạn để tự hết hiệu lực nếu tiến trình điều phối bị dừng đột ngột. Khi tiếp tục, workflow chỉ khởi động những agent chưa lưu kết quả. Một lượt Ollama đang dở được chạy lại; kết quả đã lưu được dùng lại. Nếu dùng hai tiến trình MCP, truyền lại `--peer-port` và cấu hình Redis khi tiếp tục.
 
 SQLite cấp quyền điều phối phiên trong 10 giây và tiến trình điều phối gia hạn quyền khi còn chạy. Khi worker lỗi, tiến trình điều phối lưu lỗi và nhả quyền. Nếu tiến trình điều phối bị tắt đột ngột, các tiến trình con tự dừng khi mất kết nối với nó và phiên có thể tiếp tục sau khi quyền cũ hết hạn.
+
+## Xác thực và phân quyền theo kênh
+
+[access.py](access.py) là CLI quản trị trên máy chứa SQLite. Mỗi token gắn với một tên user hoặc agent và bắt đầu với quyền rỗng. Khi dùng `--db`, CLI quản trị và MCP server cần trỏ tới cùng file.
+
+```sh
+uv run --locked access.py issue reviewer --kind agent
+uv run --locked access.py grant CREDENTIAL_ID ke-hoach read post watch
+```
+
+Lệnh `issue` in `credential_id` và token một lần. Dùng ID để quản lý quyền và nhập token vào terminal của client. SQLite lưu hash của token. Với HTTP, client tự gửi `Authorization: Bearer …`. Với stdio, host truyền token vào môi trường của tiến trình server.
+
+```sh
+read -r -s BUILD_MCP_TOKEN
+export BUILD_MCP_TOKEN
+```
+
+| Quyền | Cho phép |
+| --- | --- |
+| `read` | Gọi `read_messages` và đọc resource trạng thái kênh |
+| `post` | Gọi `post_message` với `sender` trùng tên trên token |
+| `watch` và `read` | Mở subscription để nhận thông báo mới của kênh |
+
+Server kiểm tra từng URI trước khi xác nhận subscription và kiểm tra lại quyền khi phân phối từng thông báo, kể cả qua Redis. Thu hồi toàn bộ quyền trên một kênh bằng `access.py revoke-channel CREDENTIAL_ID CHANNEL`, hoặc hủy token bằng `access.py revoke-token CREDENTIAL_ID`. HTTP dùng bearer token cấp thủ công và lắng nghe trên localhost. Quyền quản trị CLI dựa vào quyền truy cập file SQLite của hệ điều hành. [MCP SDK Subscriptions](https://py.sdk.modelcontextprotocol.io/handlers/subscriptions/#deciding-who-may-watch)
 
 ## Chạy từng agent
 
@@ -59,7 +83,7 @@ Trong terminal thứ nhất, khởi động MCP server:
 uv run --locked server.py --http
 ```
 
-Trong terminal thứ hai, chạy từng agent theo thứ tự:
+Trong terminal thứ hai, chạy từng agent theo thứ tự. Trước mỗi lệnh `run`, đặt `BUILD_MCP_TOKEN` bằng token của đúng người gửi và cấp `read`, `post` và `watch` trên `ke-hoach`. Lệnh `history` cần quyền `read`.
 
 ```sh
 uv run --locked agent.py run ke-hoach writer --model gemma3:4b \
@@ -80,7 +104,7 @@ Mỗi lệnh `run` khởi động một agent, nhận tên kênh và tên ngư�
 
 Server và workflow mặc định dùng file `.build-mcp/history.sqlite3` trong thư mục dự án. Cả hai lệnh nhận `--db PATH` để chọn file khác. SQLite giữ lịch sử khi server tắt, và thư mục dữ liệu mặc định được Git bỏ qua.
 
-Mở lại server bằng `uv run --locked server.py --http`, rồi thay `ke-hoach-<id>` bằng tên kênh workflow đã in:
+Mở lại server bằng `uv run --locked server.py --http`. Dùng token có quyền `read` trên kênh đã lưu, rồi thay `ke-hoach-<id>` bằng tên kênh workflow đã in:
 
 ```sh
 uv run --locked agent.py history 'ke-hoach-<id>' --after-position 0 --limit 2

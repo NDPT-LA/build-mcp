@@ -53,6 +53,7 @@ version = "0.2.0"
 source = { virtual = "." }
 dependencies = [
     { name = "anyio" },
+    { name = "httpx2" },
     { name = "mcp" },
     { name = "redis" },
 ]
@@ -60,6 +61,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "anyio", specifier = ">=4,<5" },
+    { name = "httpx2", specifier = ">=2.16,<3" },
     { name = "mcp", specifier = ">=2.3,<3" },
     { name = "redis", specifier = ">=7,<9" },
 ]

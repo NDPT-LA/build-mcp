@@ -9,9 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from mcp.client import Client
-
-from agent import call_tool, read_history
+from agent import call_tool, connect_mcp, read_history
 from runs import RUN_LEASE_SECONDS, RunStore
 from storage import MessageStore
 from workflow import ROLES, ROOT, run_workflow
@@ -49,9 +47,9 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         children = []
         interrupt = True
 
-        async def fake_agent(agent_port, run, role):
+        async def fake_agent(agent_port, run, role, token):
             children.append(role.name)
-            async with Client(f"http://127.0.0.1:{agent_port}/mcp") as client:
+            async with connect_mcp(f"http://127.0.0.1:{agent_port}/mcp", token) as client:
                 await read_history(client, run.channel, role.after)
                 if role.name == "reviewer" and interrupt:
                     raise RuntimeError("Agent reviewer stopped.")
