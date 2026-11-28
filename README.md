@@ -66,6 +66,18 @@ docker compose run --rm -T workflow --resume RUN_ID
 
 Container `workflow` được xóa khi lệnh kết thúc. Hai MCP server tiếp tục chạy, còn tin nhắn và checkpoint ở lại trong PostgreSQL.
 
+### Kiểm tra khôi phục khi MCP server dừng
+
+Chạy bài thử trên máy host với Docker Desktop, stack Compose đã dựng và Ollama tại `127.0.0.1:11434`:
+
+```sh
+python3 tests/smoke_compose_resume.py
+```
+
+Bài thử tạo một workflow riêng và dùng proxy HTTP tạm trên localhost để đọc phản hồi thật từ Ollama. Ngay khi Ollama phát đoạn văn bản đầu tiên của reviewer, script gửi `SIGKILL` cho `mcp-b`. Reviewer nhận phần trả lời từ Ollama sau khi server đã dừng và không đăng được tin qua MCP. Script dùng `--status` để kiểm tra lượt tiếp theo là reviewer và đối chiếu hai tin đã lưu trong PostgreSQL.
+
+Sau khi bật lại `mcp-b`, script chạy `--resume` với cùng `run_id`. Bài thử xác nhận chỉ reviewer và tester được khởi chạy, lịch sử có đúng bốn tin theo thứ tự và nội dung hai tin đầu giữ nguyên. Lần resume thứ hai xác nhận phiên đã hoàn thành và lịch sử vẫn như cũ.
+
 ## Cài đặt ngoài Docker
 
 Cần Python 3.11 trở lên và [uv](https://docs.astral.sh/uv/getting-started/installation/).

@@ -1,0 +1,156 @@
+"""Interrupt the reviewer during real Ollama inference and verify Compose recovery."""
+
+import json
+import re
+import subprocess
+from contextlib import contextmanager
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Event, Thread
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ("run", "--rm", "--no-deps", "-T")
+REVIEWER_MODEL = "llama3.2:3b"
+TASK = "Thiết kế CLI ghi chú offline và kiểm thử trường hợp trùng tiêu đề."
+
+
+def compose(*args, check=True, input_text=None):
+    result = subprocess.run(
+        ["docker", "compose", *args], cwd=ROOT, input=input_text, capture_output=True,
+        text=True, timeout=360,
+    )
+    if check and result.returncode:
+        raise RuntimeError(f"docker compose {' '.join(args)} failed:\n{result.stdout}{result.stderr}")
+    return result
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+@contextmanager
+def interrupt_on_reviewer():
+    interrupted = Event()
+    reviewer_replied = Event()
+
+    class OllamaProxy(BaseHTTPRequestHandler):
+        def do_POST(self):
+            if self.path != "/api/chat":
+                self.send_error(404)
+                return
+
+            try:
+                payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                is_reviewer = payload["model"] == REVIEWER_MODEL
+                if is_reviewer:
+                    payload["stream"] = True
+
+                conn = HTTPConnection("127.0.0.1", 11434, timeout=120)
+                try:
+                    conn.request("POST", self.path, json.dumps(payload), {"Content-Type": "application/json"})
+                    response = conn.getresponse()
+                    status = response.status
+                    body = self.collect_review(response) if is_reviewer and status == 200 else response.read()
+                finally:
+                    conn.close()
+            except Exception as error:
+                self.send_error(502, explain=str(error))
+                return
+
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            if is_reviewer and status == 200:
+                reviewer_replied.set()
+
+        def collect_review(self, response):
+            content = []
+            for line in response:
+                chunk = json.loads(line)
+                if fragment := chunk.get("message", {}).get("content"):
+                    if not chunk.get("done") and not interrupted.is_set():
+                        interrupted.set()
+                        print("Ollama streamed the first reviewer text. Stopping mcp-b.", flush=True)
+                        compose("kill", "-s", "SIGKILL", "mcp-b")
+                    content.append(fragment)
+                if chunk.get("done"):
+                    chunk["message"]["content"] = "".join(content)
+                    return json.dumps(chunk).encode()
+            raise RuntimeError("Ollama ended the reviewer stream before reporting completion.")
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), OllamaProxy) as proxy:
+        thread = Thread(target=proxy.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://host.docker.internal:{proxy.server_port}", interrupted, reviewer_replied
+        finally:
+            proxy.shutdown()
+            thread.join()
+
+
+def status(run_id):
+    return json.loads(compose(*WORKFLOW, "workflow", "--status", run_id).stdout)
+
+
+def history(channel):
+    query = """
+        SELECT COALESCE(json_agg(m ORDER BY m.position), '[]')
+        FROM (
+            SELECT position, sender, text FROM messages WHERE channel = :'channel'
+        ) AS m;
+    """
+    return json.loads(compose(
+        "exec", "-T", "postgres", "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-v", f"channel={channel}",
+        "-U", "build_mcp", "-d", "build_mcp", input_text=query,
+    ).stdout)
+
+
+def positions(rows):
+    return [(row["position"], row["sender"]) for row in rows]
+
+
+def main():
+    compose("up", "-d", "--wait", "--wait-timeout", "60", "mcp-a", "mcp-b")
+    try:
+        with interrupt_on_reviewer() as (url, interrupted, reviewer_replied):
+            result = compose(*WORKFLOW, "-e", f"BUILD_MCP_OLLAMA_URL={url}", "workflow", TASK, check=False)
+        match = re.search(r"^Run ID: ([0-9a-f]{32})$", result.stdout, re.MULTILINE)
+        require(match and interrupted.is_set() and reviewer_replied.is_set() and result.returncode != 0,
+                f"Expected a reviewer reply and a failed workflow after stopping mcp-b:\n"
+                f"{result.stdout}{result.stderr}")
+        run_id = match[1]
+        stopped = status(run_id)
+        before = history(stopped["channel"])
+        require(stopped["status"] == "failed" and stopped["next_agent"] == "reviewer",
+                f"Unexpected checkpoint after stopping mcp-b: {stopped}")
+        require(positions(before) == [(1, "user"), (2, "writer")], "Unexpected history before resume.")
+        print(f"{run_id}: failed, next=reviewer, {positions(before)}", flush=True)
+    finally:
+        compose("up", "-d", "--wait", "--wait-timeout", "60", "mcp-b")
+
+    resumed = compose(*WORKFLOW, "workflow", "--resume", run_id)
+    workers = re.findall(r"^\[(\w+)\] Worker PID \d+$", resumed.stdout, re.MULTILINE)
+    require(sorted(workers) == ["reviewer", "tester"], f"Unexpected workers after resume: {workers}")
+    finished = status(run_id)
+    after = history(finished["channel"])
+    require(finished["status"] == "completed" and finished["channel"] == stopped["channel"],
+            f"Unexpected checkpoint after resume: {finished}")
+    expected = [(1, "user"), (2, "writer"), (3, "reviewer"), (4, "tester")]
+    require(positions(after) == expected and after[:2] == before, "Missing, duplicated or changed messages.")
+
+    repeated = compose(*WORKFLOW, "workflow", "--resume", run_id)
+    require("Worker PID" not in repeated.stdout and history(finished["channel"]) == after,
+            "Resuming a completed run started a worker or changed history.")
+    print(f"{run_id}: completed, workers={sorted(workers)}, messages={positions(after)}")
+    print("Resuming again started no workers and left all four messages unchanged.")
+
+
+if __name__ == "__main__":
+    main()
