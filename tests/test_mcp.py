@@ -2,9 +2,10 @@ import asyncio
 import json
 import os
 import socket
+import sqlite3
 import sys
 import unittest
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -335,3 +336,26 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 async with asyncio.timeout(0.5):
                     await anext(events)
             self.assertEqual(await self.call(second, "read_messages", channel="alpha"), [])
+
+    async def test_queue_survives_start_and_restart_with_redis_offline(self):
+        with socket.socket() as unavailable:
+            unavailable.bind(("127.0.0.1", 0))
+            redis_url = f"redis://127.0.0.1:{unavailable.getsockname()[1]}/0"
+
+            async with self.http_server(redis_url=redis_url) as url, Client(url) as client:
+                async with asyncio.timeout(3):
+                    position = await self.call(
+                        client, "post_message", channel="alpha", sender="writer", text="Offline"
+                    )
+                self.assertEqual(position, 1)
+
+            async with self.http_server(redis_url=redis_url) as url, Client(url) as client:
+                self.assertEqual(
+                    await self.call(client, "read_messages", channel="alpha"),
+                    [{"sender": "writer", "text": "Offline"}],
+                )
+                with closing(sqlite3.connect(self.db_path)) as db:
+                    pending = db.execute(
+                        "SELECT channel, position FROM notification_outbox"
+                    ).fetchall()
+                self.assertEqual(pending, [("alpha", 1)])

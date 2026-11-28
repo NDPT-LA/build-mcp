@@ -16,7 +16,7 @@ uv sync --locked
 uv run --locked python -m unittest discover -s tests -v
 ```
 
-Các test mở server thật qua `stdio` và Streamable HTTP với file SQLite tạm. Chúng kiểm tra hợp đồng tool, lịch sử sau khi khởi động lại, ghi đồng thời, phân trang và thông báo theo từng kênh.
+Các test mở server thật qua `stdio` và Streamable HTTP với file SQLite tạm. Bộ test kiểm tra hợp đồng tool, lịch sử sau khi khởi động lại, phân trang, thông báo theo kênh và phục hồi hàng đợi thông báo.
 
 ## Gọi tool qua stdio
 
@@ -96,9 +96,15 @@ uv run --locked workflow.py "Thiết kế CLI offline để ưu tiên công vi�
   --peer-port 8767 --redis-url redis://127.0.0.1:6379/0
 ```
 
-Workflow khởi động hai tiến trình MCP. Writer và tester kết nối cổng `8766`, reviewer kết nối cổng `8767`. Hai server dùng cùng file SQLite và một Redis Stream. Sau khi lưu tin, server ghi URI kênh vào Redis. Mỗi server giữ cursor Redis riêng và chờ bằng `XREAD BLOCK 0`. Khi có sự kiện, nó phát thông báo MCP tới client đã đăng ký kênh đó. Redis chuyển URI và SQLite giữ nội dung tin. [Redis XREAD](https://redis.io/docs/latest/commands/xread/)
+Workflow khởi động hai tiến trình MCP. Writer và tester kết nối cổng `8766`, reviewer kết nối cổng `8767`. Hai server dùng cùng file SQLite và một Redis Stream. Tác vụ gửi thông báo ghi URI kênh vào Redis sau khi tin đã được lưu. Mỗi server giữ cursor Redis riêng và chờ bằng `XREAD BLOCK 0`. Khi có sự kiện, nó phát thông báo MCP tới client đã đăng ký kênh đó. Redis chuyển URI và SQLite giữ nội dung tin. [Redis XREAD](https://redis.io/docs/latest/commands/xread/)
 
-Để khởi động hai server riêng bằng `server.py --http`, dùng hai giá trị `--port` khác nhau, cùng file `--db` và cùng `--redis-url`. Có thể đặt URL bằng biến môi trường `BUILD_MCP_REDIS_URL`. Các file SQLite khác nhau dùng các Redis Stream khác nhau. Stream giữ một lượng sự kiện gần đây và SQLite giữ lịch sử qua các lần chạy. Nếu Redis không xác nhận phát sự kiện sau khi SQLite đã ghi tin, tool trả lỗi kèm vị trí đã lưu.
+Để khởi động hai server riêng bằng `server.py --http`, dùng hai giá trị `--port` khác nhau, cùng file `--db` và cùng `--redis-url`. Có thể đặt URL bằng biến môi trường `BUILD_MCP_REDIS_URL`. Các file SQLite khác nhau dùng các Redis Stream khác nhau. Stream giữ một lượng sự kiện gần đây và SQLite giữ lịch sử qua các lần chạy.
+
+### Khôi phục sau khi Redis gián đoạn
+
+Với Redis được cấu hình, `post_message` ghi tin và mục cần gửi vào bảng `notification_outbox` trong cùng một giao dịch SQLite. Sau khi SQLite commit, tool trả về vị trí tin. Tác vụ gửi nhận quyền xử lý từng mục trong một khoảng thời gian, gửi URI sang Redis bằng `XADD` và xóa mục khi Redis xác nhận.
+
+Khi Redis gián đoạn, mục chờ vẫn nằm trong SQLite và server tiếp tục thử gửi. Nếu server đang xử lý dừng, một server dùng cùng file SQLite có thể nhận lại mục đó khi hết thời hạn giữ. Sự kiện có thể được phát lại nếu Redis đã nhận nhưng kết quả xác nhận bị mất. Agent đọc theo vị trí, nên các tín hiệu lặp chỉ dẫn tới việc kiểm tra phần lịch sử mới. [Transactional outbox](https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/transactional-outbox.html)
 
 Để chạy cả các test giữa hai tiến trình MCP, dùng Redis đang chạy:
 

@@ -9,16 +9,16 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from channel_resource import CHANNEL_RESOURCE, channel_uri
-from redis_bus import NotificationUnavailable, RedisSubscriptionBus
+from redis_bus import RedisSubscriptionBus
 from storage import DEFAULT_DB_PATH, Message, MessageStore
 
 
 def create_server(store: MessageStore, redis_url: str | None = None) -> MCPServer:
-    if redis_url:
-        bus = RedisSubscriptionBus(redis_url, store.db_path)
-        mcp = MCPServer("build-mcp", subscriptions=bus, lifespan=bus.lifespan)
-    else:
+    bus = RedisSubscriptionBus(redis_url, store) if redis_url else None
+    if bus is None:
         mcp = MCPServer("build-mcp")
+    else:
+        mcp = MCPServer("build-mcp", subscriptions=bus, lifespan=bus.lifespan)
 
     @mcp.tool()
     def word_count(text: str) -> int:
@@ -38,15 +38,16 @@ def create_server(store: MessageStore, redis_url: str | None = None) -> MCPServe
         if not all(value.strip() for value in (channel, sender, text)):
             raise ToolError("Channel, sender, and message text must be non-empty.")
 
-        # Once the write starts, let it commit and publish even if the caller disconnects.
+        def append() -> int:
+            return store.append(channel, sender, text, notify_via_redis=bus is not None)
+
+        # Finish the local write and signal the relay even if the caller disconnects.
         with CancelScope(shield=True):
-            position = await to_thread.run_sync(store.append, channel, sender, text)
-            try:
+            position = await to_thread.run_sync(append)
+            if bus is None:
                 await ctx.notify_resource_updated(channel_uri(channel))
-            except NotificationUnavailable as error:
-                raise ToolError(
-                    f"Message saved at position {position}, but Redis did not confirm the notification."
-                ) from error
+            else:
+                bus.wake_outbox()
         return position
 
     @mcp.tool()

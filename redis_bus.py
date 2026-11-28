@@ -1,16 +1,23 @@
 import asyncio
 import logging
+import sqlite3
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from hashlib import sha256
-from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.subscriptions import InMemorySubscriptionBus, ResourceUpdated, ServerEvent
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
+from channel_resource import channel_uri
+from storage import MessageStore
+
 logger = logging.getLogger(__name__)
+
+RETRY_SECONDS = 1
+PUBLISH_TIMEOUT = 5
+LEASE_SECONDS = 15
 
 
 class NotificationUnavailable(RuntimeError):
@@ -18,9 +25,11 @@ class NotificationUnavailable(RuntimeError):
 
 
 class RedisSubscriptionBus(InMemorySubscriptionBus):
-    def __init__(self, url: str, db_path: Path) -> None:
+    def __init__(self, url: str, store: MessageStore) -> None:
         super().__init__()
-        namespace = sha256(str(db_path.resolve()).encode("utf-8")).hexdigest()
+        self._store = store
+        self._outbox_ready = asyncio.Event()
+        namespace = sha256(str(store.db_path.resolve()).encode("utf-8")).hexdigest()
         self._stream = f"build-mcp:updates:{namespace}"
         self._redis = Redis.from_url(
             url, decode_responses=True, protocol=2, socket_connect_timeout=5, socket_timeout=None
@@ -32,25 +41,49 @@ class RedisSubscriptionBus(InMemorySubscriptionBus):
             return
 
         try:
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(PUBLISH_TIMEOUT):
                 await self._redis.xadd(self._stream, {"uri": event.uri}, maxlen=4096)
         except (RedisError, TimeoutError) as error:
             raise NotificationUnavailable("Redis could not accept the resource update.") from error
 
+    def wake_outbox(self) -> None:
+        self._outbox_ready.set()
+
     @asynccontextmanager
     async def lifespan(self, _server: MCPServer) -> AsyncIterator[None]:
-        async with self._redis:
-            # Capture the tail once, before accepting MCP clients.
-            async with asyncio.timeout(5):
-                latest = await self._redis.xrevrange(self._stream, count=1)
-            cursor = latest[0][0] if latest else "0-0"
-            reader = asyncio.create_task(self._forward_updates(cursor))
+        async with self._redis, asyncio.TaskGroup() as tasks:
+            # Replay retained hints on startup so serving clients does not depend on Redis being up.
+            reader = tasks.create_task(self._forward_updates("0-0"))
+            relay = tasks.create_task(self._deliver_pending())
             try:
                 yield
             finally:
                 reader.cancel()
-                with suppress(asyncio.CancelledError):
-                    await reader
+                relay.cancel()
+
+    async def _deliver_pending(self) -> None:
+        while True:
+            self._outbox_ready.clear()
+            try:
+                entry = await asyncio.to_thread(self._store.claim_notification, LEASE_SECONDS)
+                if entry is None:
+                    # Also pick up writes left by other server processes.
+                    try:
+                        await asyncio.wait_for(self._outbox_ready.wait(), timeout=RETRY_SECONDS)
+                    except TimeoutError:
+                        pass
+                    continue
+
+                try:
+                    await self.publish(ResourceUpdated(uri=channel_uri(entry.channel)))
+                except NotificationUnavailable:
+                    await asyncio.to_thread(self._store.retry_notification, entry, RETRY_SECONDS)
+                    await asyncio.sleep(RETRY_SECONDS)
+                else:
+                    await asyncio.to_thread(self._store.acknowledge_notification, entry)
+            except sqlite3.OperationalError:
+                logger.warning("SQLite notification outbox unavailable. Retrying.")
+                await asyncio.sleep(RETRY_SECONDS)
 
     async def _forward_updates(self, cursor: str) -> None:
         while True:
@@ -59,7 +92,7 @@ class RedisSubscriptionBus(InMemorySubscriptionBus):
                 updates = await self._redis.xread({self._stream: cursor}, count=128, block=0)
             except RedisError:
                 logger.warning("Redis notification stream disconnected. Reconnecting.")
-                await asyncio.sleep(1)
+                await asyncio.sleep(RETRY_SECONDS)
                 continue
 
             for _, entries in updates:
