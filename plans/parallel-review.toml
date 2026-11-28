@@ -1,0 +1,23 @@
+[[roles]]
+name = "writer"
+model = "gemma3:4b"
+after = ["user"]
+instruction = "Đề xuất ba bước triển khai cho yêu cầu của user. Mỗi bước một dòng."
+
+[[roles]]
+name = "technical-reviewer"
+model = "llama3.2:3b"
+after = ["writer"]
+instruction = "Đọc đề xuất của writer. Nêu một rủi ro kỹ thuật và cách kiểm tra cụ thể."
+
+[[roles]]
+name = "editor"
+model = "qwen3:1.7b"
+after = ["writer"]
+instruction = "Đọc đề xuất của writer. Viết lại phần hướng dẫn sử dụng hoặc thông báo lỗi để người dùng hiểu ngay."
+
+[[roles]]
+name = "tester"
+model = "qwen3.5:2b"
+after = ["technical-reviewer", "editor"]
+instruction = "Đọc hai phản hồi từ technical-reviewer và editor. Viết hai ca kiểm thử có đầu vào và kết quả mong đợi, mỗi ca dựa trên một phản hồi."

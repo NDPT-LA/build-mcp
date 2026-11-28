@@ -3,3 +3,5 @@
 !pyproject.toml
 !uv.lock
 !*.py
+!plans/
+!plans/*.toml

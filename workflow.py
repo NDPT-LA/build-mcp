@@ -10,26 +10,11 @@ from pathlib import Path
 
 from access import AccessStore, Permission
 from agent import MCP_UNAVAILABLE_EXIT, MCPConnectionLost, call_tool, connect_mcp, iter_messages, run_cli
-from runs import RUN_LEASE_SECONDS, Role, RunStore, WorkflowRun
+from runs import RUN_LEASE_SECONDS, Role, RunStore, WorkflowRun, load_plan
 from database import POSTGRES_ENV, Database, add_database_arguments, database_from_args
 
 ROOT = Path(__file__).resolve().parent
-ROLES = (
-    Role(
-        "writer", "gemma3:4b", "user",
-        "Đọc yêu cầu của user rồi đề xuất ba bước triển khai cụ thể. Mỗi bước một dòng.",
-    ),
-    Role(
-        "reviewer", "llama3.2:3b", "writer",
-        "Đọc yêu cầu của user và đề xuất của writer. Trích một chi tiết từ đề xuất, "
-        "nêu một rủi ro, rồi đề xuất một cách kiểm thử cụ thể.",
-    ),
-    Role(
-        "tester", "qwen3.5:2b", "reviewer",
-        "Đọc đề xuất và phản biện. Viết đúng hai ca kiểm thử đánh số 1 và 2, "
-        "mỗi ca ghi một đầu vào và một kết quả mong đợi. Trả lời trong bốn dòng.",
-    ),
-)
+DEFAULT_PLAN = ROOT / "plans" / "default.toml"
 
 
 async def stop(process: asyncio.subprocess.Process) -> None:
@@ -63,11 +48,11 @@ async def wait_until_listening(server: asyncio.subprocess.Process, port: int) ->
 
 
 async def run_agent(url: str, run: WorkflowRun, role: Role, token: str) -> None:
+    dependencies = [f"--after={sender}" for sender in role.after]
     process = await asyncio.create_subprocess_exec(
         sys.executable, str(ROOT / "agent.py"), "--mcp-url", url,
-        "run", run.channel, role.name, "--model", role.model,
-        "--instruction", role.instruction, "--after", role.after,
-        "--request-id", run.request_id(role.name),
+        "run", f"--model={role.model}", f"--instruction={role.instruction}", *dependencies,
+        "--request-id", run.request_id(role.name), "--", run.channel, role.name,
         env={**os.environ, "BUILD_MCP_WATCH_PARENT": "1", "BUILD_MCP_TOKEN": token},
         stdin=asyncio.subprocess.PIPE,
     )
@@ -213,7 +198,7 @@ async def execute_with_recovery(
 async def run_workflow(
     task: str | None, port: int, db_path: Database | Path, *,
     peer_port: int | None = None, redis_url: str | None = None, resume: str | None = None,
-    mcp_urls: list[str] | None = None, recovery_timeout: int = 0,
+    mcp_urls: list[str] | None = None, recovery_timeout: int = 0, plan: Path | None = None,
 ) -> None:
     if mcp_urls and peer_port is not None:
         raise RuntimeError("Existing MCP endpoints cannot be combined with --peer-port.")
@@ -224,7 +209,7 @@ async def run_workflow(
     if resume is None:
         if task is None or not task.strip():
             raise RuntimeError("Workflow task must be non-empty.")
-        run = store.create(task, ROLES)
+        run = store.create(task, load_plan(plan or DEFAULT_PLAN))
     else:
         run = store.get(resume)
     print(f"Run ID: {run.id}", flush=True)
@@ -272,6 +257,7 @@ async def main(args: argparse.Namespace) -> None:
         await run_workflow(
             args.task, args.port or 8766, database, peer_port=args.peer_port, redis_url=args.redis_url,
             resume=args.resume, mcp_urls=args.mcp_url, recovery_timeout=args.recovery_timeout,
+            plan=args.plan,
         )
 
 
@@ -281,6 +267,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--resume", metavar="RUN_ID", help="Continue an existing workflow.")
     mode.add_argument("--status", metavar="RUN_ID", help="Show the state of an existing workflow.")
+    parser.add_argument("--plan", type=Path, help="TOML roles file for a new run (default: plans/default.toml).")
     endpoints = parser.add_mutually_exclusive_group()
     endpoints.add_argument("--port", type=int, help="Port for a local MCP server (default: 8766).")
     endpoints.add_argument("--mcp-url", action="append", help="Existing MCP endpoint. Repeat for multiple servers.")
@@ -295,6 +282,8 @@ if __name__ == "__main__":
     if args.resume is not None or args.status is not None:
         if args.task is not None:
             parser.error("task cannot be used with --resume or --status")
+        if args.plan is not None:
+            parser.error("--plan is only used to create a new run")
     elif args.task is None or not args.task.strip():
         parser.error("provide a task, --resume RUN_ID, or --status RUN_ID")
     if args.port is not None and not 1 <= args.port <= 65535:

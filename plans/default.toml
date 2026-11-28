@@ -1,0 +1,17 @@
+[[roles]]
+name = "writer"
+model = "gemma3:4b"
+after = ["user"]
+instruction = "Đọc yêu cầu của user rồi đề xuất ba bước triển khai cụ thể. Mỗi bước một dòng."
+
+[[roles]]
+name = "reviewer"
+model = "llama3.2:3b"
+after = ["writer"]
+instruction = "Đọc yêu cầu của user và đề xuất của writer. Trích một chi tiết từ đề xuất, nêu một rủi ro, rồi đề xuất một cách kiểm thử cụ thể."
+
+[[roles]]
+name = "tester"
+model = "qwen3.5:2b"
+after = ["reviewer"]
+instruction = "Đọc đề xuất và phản biện. Viết đúng hai ca kiểm thử đánh số 1 và 2, mỗi ca ghi một đầu vào và một kết quả mong đợi. Trả lời trong bốn dòng."

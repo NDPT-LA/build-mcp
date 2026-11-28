@@ -9,6 +9,7 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-dev --no-install-project
 
 COPY *.py ./
+COPY plans ./plans
 RUN install -d -o 65532 -g 65532 .build-mcp
 USER 65532:65532
 CMD ["python", "server.py", "--http"]

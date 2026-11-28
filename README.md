@@ -68,6 +68,26 @@ Container `workflow` được xóa khi lệnh kết thúc. Hai MCP server tiếp
 
 Nếu một MCP server mất kết nối, workflow giữ quyền điều phối và tự chờ MCP sẵn sàng trong khi container `workflow` còn chạy. Khi kết nối lại được, nó đọc checkpoint từ PostgreSQL và chỉ chạy các lượt chưa lưu, trên cùng `run_id`. Compose mặc định chờ đến khi MCP quay lại. Đặt `MCP_RECOVERY_TIMEOUT` thành số giây dương để giới hạn thời gian khôi phục tính từ lỗi kết nối đầu tiên, hoặc đặt `0` để tắt tự khôi phục. Nếu hết hạn hoặc container `workflow` đã dừng, dùng `--resume RUN_ID` sau khi MCP sẵn sàng.
 
+### Cấu hình vai trò và điều kiện bắt đầu
+
+Mỗi bảng `[[roles]]` trong file TOML khai báo `name`, `model`, `instruction` và `after`. Danh sách `after` chứa tên các lượt phải gửi tin trước khi agent gọi Ollama. `user` là lượt gửi đề bài. Tên vai trò phải duy nhất và các điều kiện chờ phải dẫn về `user` mà không tạo vòng lặp.
+
+[Kế hoạch mặc định](plans/default.toml) chạy `writer → reviewer → tester`. [Kế hoạch duyệt song song](plans/parallel-review.toml) cho `technical-reviewer` và `editor` cùng chờ `writer`, rồi `tester` chờ cả hai. Hai nhánh có thể gửi yêu cầu Ollama độc lập và đăng theo thứ tự hoàn thành. Cài thêm `qwen3:1.7b` cho vai trò `editor` nếu cần.
+
+```sh
+docker compose run --rm -T workflow --plan plans/parallel-review.toml \
+  "Thiết kế CLI ghi chú offline và kiểm thử trường hợp trùng tiêu đề"
+```
+
+Để dùng file trên host mà không build lại image, mount file vào container khi tạo phiên mới.
+
+```sh
+docker compose run --rm -T -v "$PWD/my-plan.toml:/tmp/my-plan.toml:ro" \
+  workflow --plan /tmp/my-plan.toml "Thiết kế CLI ghi chú offline"
+```
+
+Workflow lưu bản kế hoạch vào database cùng `run_id`. Khi resume, nó đọc bản đã lưu. Trong `--status`, `ready_agents` liệt kê những lượt chưa hoàn thành có đủ điều kiện, còn `next_agent` là tên đầu tiên trong danh sách đó.
+
 ### Kiểm tra khôi phục khi MCP server dừng
 
 Chạy bài thử trên máy host với Docker Desktop, stack Compose đã dựng và Ollama tại `127.0.0.1:11434`:
@@ -79,6 +99,8 @@ python3 tests/smoke_compose_resume.py
 Bài thử tạo một workflow riêng và dùng proxy HTTP tạm trên localhost để đọc phản hồi thật từ Ollama. Ngay khi Ollama phát đoạn văn bản đầu tiên của reviewer, script gửi `SIGKILL` cho `mcp-b`. Reviewer nhận phần trả lời từ Ollama sau khi server đã dừng và không đăng được tin qua MCP. Script đợi workflow báo đang chờ MCP, rồi dùng `--status` để kiểm tra lượt tiếp theo là reviewer và đối chiếu hai tin đã lưu trong PostgreSQL.
 
 Script bật lại `mcp-b`. Tiến trình workflow ban đầu tự tiếp tục với cùng `run_id`. Bài thử xác nhận chỉ reviewer và tester được khởi chạy lại, lịch sử có đúng bốn tin theo thứ tự và nội dung hai tin đầu giữ nguyên.
+
+Với kế hoạch duyệt song song, dùng `python3 tests/smoke_compose_resume.py --parallel`. Bài thử đợi `editor` lưu kết quả rồi ngắt `mcp-b` khi phản hồi của `technical-reviewer` còn đang đi qua proxy. Sau khi MCP quay lại, chỉ `technical-reviewer` và `tester` được khởi chạy lại. Lịch sử cuối có đúng năm tin.
 
 ## Cài đặt ngoài Docker
 
@@ -286,7 +308,7 @@ flowchart LR
     MCP_B <-->|"Tín hiệu tin mới"| Redis
 ```
 
-Trong mỗi lượt chạy model, [agent.py](agent.py) đọc tối đa 20 tin mỗi yêu cầu MCP. Khi chờ một người gửi, agent tiếp tục từ vị trí cuối đã đọc. Agent đưa tối đa 20 tin vào prompt, giữ lại tin kích hoạt lượt nếu tin đó đã ra khỏi cửa sổ gần nhất. Agent gọi Ollama tại `BUILD_MCP_OLLAMA_URL`, mặc định là `http://127.0.0.1:11434` ngoài Compose, rồi đăng phản hồi vào cùng kênh. Giới hạn 20 tính theo số tin, còn cửa sổ ngữ cảnh của model là 4.096 token. [Kiến trúc MCP](https://modelcontextprotocol.io/docs/learn/architecture) · [Ollama Chat API](https://docs.ollama.com/api/chat)
+Trong mỗi lượt chạy model, [agent.py](agent.py) đọc tối đa 20 tin mỗi yêu cầu MCP và tiếp tục từ vị trí cuối đã đọc. Prompt giữ tin của từng lượt được khai báo trong `after`, rồi bổ sung các tin gần nhất vào cửa sổ 20 tin. Agent gọi Ollama tại `BUILD_MCP_OLLAMA_URL`, mặc định là `http://127.0.0.1:11434` ngoài Compose, rồi đăng phản hồi vào cùng kênh. Cửa sổ ngữ cảnh của model là 4.096 token. [Kiến trúc MCP](https://modelcontextprotocol.io/docs/learn/architecture) · [Ollama Chat API](https://docs.ollama.com/api/chat)
 
 ## Giấy phép
 

@@ -1,5 +1,6 @@
 """Interrupt the reviewer during real Ollama inference and verify Compose recovery."""
 
+import argparse
 import json
 import re
 import subprocess
@@ -33,7 +34,7 @@ def require(condition, message):
 
 
 @contextmanager
-def interrupt_on_reviewer():
+def interrupt_on_reviewer(before_cut):
     interrupted = Event()
     reviewer_replied = Event()
 
@@ -75,6 +76,7 @@ def interrupt_on_reviewer():
                 chunk = json.loads(line)
                 if fragment := chunk.get("message", {}).get("content"):
                     if not chunk.get("done") and not interrupted.is_set():
+                        before_cut()
                         interrupted.set()
                         print("Ollama streamed the first reviewer text. Stopping mcp-b.", flush=True)
                         compose("kill", "-s", "SIGKILL", "mcp-b")
@@ -130,26 +132,56 @@ def wait_for_recovery(process, log_path):
     raise RuntimeError(f"Workflow did not wait for MCP recovery:\n{log_path.read_text(encoding='utf-8')}")
 
 
+def wait_for_editor(log_path):
+    log = log_path.read_text(encoding="utf-8")
+    run_id = re.search(r"^Run ID: ([0-9a-f]{32})$", log, re.MULTILINE)
+    require(run_id, "Could not identify the run waiting for editor.")
+    deadline = monotonic() + 60
+    while monotonic() < deadline:
+        if any(row["sender"] == "editor" for row in history(f"ke-hoach-{run_id[1]}")):
+            print("Editor committed while the reviewer reply was still in flight.", flush=True)
+            return
+        sleep(0.3)
+    raise RuntimeError("Editor did not commit while technical-reviewer was still running.")
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--parallel", action="store_true", help="Interrupt the parallel review plan.")
+    args = parser.parse_args()
+    reviewer = "technical-reviewer" if args.parallel else "reviewer"
+    expected_before = [(1, "user"), (2, "writer")]
+    if args.parallel:
+        expected_before.append((3, "editor"))
+    options = ("--plan", "plans/parallel-review.toml") if args.parallel else ()
     compose("up", "-d", "--wait", "--wait-timeout", "60", "mcp-a", "mcp-b")
-    with interrupt_on_reviewer() as (url, interrupted, reviewer_replied), TemporaryDirectory() as directory:
+    with TemporaryDirectory() as directory:
         log_path = Path(directory) / "workflow.log"
-        with log_path.open("w", encoding="utf-8") as output:
+
+        def before_cut():
+            if args.parallel:
+                wait_for_editor(log_path)
+
+        with (
+            interrupt_on_reviewer(before_cut) as (url, interrupted, reviewer_replied),
+            log_path.open("w", encoding="utf-8") as output,
+        ):
             process = subprocess.Popen(
-                ["docker", "compose", *WORKFLOW, "-e", f"BUILD_MCP_OLLAMA_URL={url}", "workflow", TASK],
+                ["docker", "compose", *WORKFLOW, "-e", f"BUILD_MCP_OLLAMA_URL={url}", "workflow", *options, TASK],
                 cwd=ROOT, stdout=output, stderr=subprocess.STDOUT,
             )
             try:
                 try:
                     run_id = wait_for_recovery(process, log_path)
-                    require(interrupted.is_set() and reviewer_replied.is_set(),
-                            "Expected a reviewer reply and an interrupted MCP connection.")
+                    require(interrupted.is_set(), "Expected an interrupted MCP connection.")
+                    if not args.parallel:
+                        require(reviewer_replied.is_set(), "Expected an Ollama reviewer reply before retrying.")
                     stopped = status(run_id)
                     before = history(stopped["channel"])
-                    require(stopped["status"] == "running" and stopped["next_agent"] == "reviewer",
+                    require(stopped["status"] == "running" and stopped["ready_agents"] == [reviewer],
                             f"Unexpected checkpoint while mcp-b was down: {stopped}")
-                    require(positions(before) == [(1, "user"), (2, "writer")], "Unexpected history before recovery.")
-                    print(f"{run_id}: waiting for mcp-b, next=reviewer, {positions(before)}", flush=True)
+                    require(positions(before) == expected_before, "Unexpected history before recovery.")
+                    print(f"{run_id}: waiting for mcp-b, next={reviewer}, {positions(before)}", flush=True)
                 finally:
                     compose("up", "-d", "--wait", "--wait-timeout", "60", "mcp-b")
                 require(process.wait(timeout=180) == 0,
@@ -165,14 +197,14 @@ def main():
     marker = f"MCP ready. Continuing run {run_id} from PostgreSQL or SQLite checkpoints."
     require(marker in log, f"Missing automatic continuation for {run_id}.")
     resumed_log = log.split(marker, 1)[1]
-    workers = re.findall(r"^\[(\w+)\] Worker PID \d+$", resumed_log, re.MULTILINE)
-    require(sorted(workers) == ["reviewer", "tester"], f"Unexpected workers after recovery: {workers}")
+    workers = re.findall(r"^\[([^\]]+)\] Worker PID \d+$", resumed_log, re.MULTILINE)
+    require(sorted(workers) == sorted([reviewer, "tester"]), f"Unexpected workers after recovery: {workers}")
     finished = status(run_id)
     after = history(finished["channel"])
     require(finished["status"] == "completed" and finished["channel"] == stopped["channel"],
             f"Unexpected checkpoint after recovery: {finished}")
-    expected = [(1, "user"), (2, "writer"), (3, "reviewer"), (4, "tester")]
-    require(positions(after) == expected and after[:2] == before, "Missing, duplicated or changed messages.")
+    expected = expected_before + [(len(before) + 1, reviewer), (len(before) + 2, "tester")]
+    require(positions(after) == expected and after[:len(before)] == before, "Missing, duplicated or changed messages.")
 
     print(f"{run_id}: completed, workers={sorted(workers)}, messages={positions(after)}")
     print("The original workflow process finished without a --resume command or duplicate messages.")

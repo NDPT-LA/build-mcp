@@ -3,7 +3,7 @@ import asyncio
 import json
 import os
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from contextlib import aclosing, asynccontextmanager
 
 from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
@@ -143,30 +143,37 @@ async def history_updates(
 
 
 async def read_history(
-    client: Client, channel: str, wait_for_sender: str | None
+    client: Client, channel: str, wait_for: str | Iterable[str] | None
 ) -> tuple[list[dict[str, str]], int]:
+    required = {wait_for} if isinstance(wait_for, str) else set(wait_for or ())
+    pending = required.copy()
     position = 0
-    recent: deque[dict[str, str]] = deque(maxlen=CONTEXT_MESSAGES)
-    trigger = None
+    recent: deque[tuple[int, dict[str, str]]] = deque(maxlen=CONTEXT_MESSAGES)
+    dependencies: dict[str, tuple[int, dict[str, str]]] = {}
 
     try:
         async with asyncio.timeout(270), aclosing(
-            history_updates(client, channel, subscribe=wait_for_sender is not None)
+            history_updates(client, channel, subscribe=bool(pending))
         ) as updates:
             async for _ in updates:
                 async for message in iter_messages(client, channel, after=position):
                     position += 1
-                    recent.append(message)
-                    if message["sender"] == wait_for_sender:
-                        trigger = message
+                    recent.append((position, message))
+                    sender = message["sender"]
+                    if sender in required:
+                        pending.discard(sender)
+                        dependencies[sender] = (position, message)
 
-                if wait_for_sender is None or trigger is not None:
-                    # Keep the message that triggered this turn even if newer ones displaced it.
-                    if trigger is not None and all(message is not trigger for message in recent):
-                        recent[0] = trigger
-                    return list(recent), position
+                if not pending:
+                    # Keep all dependency replies, then fill the remaining context with recent messages.
+                    context = dict(dependencies.values())
+                    for index, message in reversed(recent):
+                        if len(context) >= CONTEXT_MESSAGES:
+                            break
+                        context[index] = message
+                    return [context[index] for index in sorted(context)], position
     except TimeoutError as error:
-        raise RuntimeError(f"Hết thời gian đọc #{channel} (chờ tin từ {wait_for_sender}).") from error
+        raise RuntimeError(f"Hết thời gian đọc #{channel} (chờ tin từ {', '.join(sorted(pending))}).") from error
 
 
 async def main(args: argparse.Namespace) -> None:
@@ -189,8 +196,8 @@ async def main(args: argparse.Namespace) -> None:
             print(json.dumps(history, ensure_ascii=False, indent=2))
             return
 
-        if args.after is not None:
-            print(f"[{args.name}] Đang chờ tin từ {args.after} trong #{args.channel}.", flush=True)
+        if args.after:
+            print(f"[{args.name}] Đang chờ tin từ {', '.join(args.after)} trong #{args.channel}.", flush=True)
 
         history, count = await read_history(client, args.channel, args.after)
         print(
@@ -233,7 +240,7 @@ if __name__ == "__main__":
     run.add_argument("name")
     run.add_argument("--model", required=True)
     run.add_argument("--instruction", required=True)
-    run.add_argument("--after", help="Wait for a message from this sender before replying.")
+    run.add_argument("--after", action="append", help="Wait for this sender. Repeat to require all senders.")
     run.add_argument("--request-id", help="Stable ID for posting this reply.")
     history = commands.add_parser("history", help="Read the channel without invoking a model.")
     history.add_argument("channel")

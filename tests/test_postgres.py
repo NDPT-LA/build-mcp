@@ -20,9 +20,9 @@ from channel_resource import channel_uri
 from database import Database
 from migrate_sqlite import migrate
 from redis_bus import LEASE_SECONDS
-from runs import RunStore
+from runs import RunStore, load_plan
 from storage import MessageStore, MessageWrite
-from workflow import ROLES, start_server
+from workflow import DEFAULT_PLAN, start_server
 
 TEST_DSN = os.getenv("BUILD_MCP_TEST_POSTGRES_DSN")
 TEST_REDIS_URL = os.getenv("BUILD_MCP_TEST_REDIS_URL")
@@ -45,7 +45,7 @@ class PostgreSQLTests(unittest.IsolatedAsyncioTestCase):
         source_runs = RunStore(self.sqlite_path)
         source_messages = MessageStore(self.sqlite_path)
         source_access = AccessStore(self.sqlite_path)
-        run = source_runs.create("Đề bài", ROLES)
+        run = source_runs.create("Đề bài", load_plan(DEFAULT_PLAN))
         with patch("runs.time", return_value=100):
             source_runs.claim(run.id)
         credential = source_access.issue("writer", "agent")
