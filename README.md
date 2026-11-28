@@ -66,6 +66,8 @@ docker compose run --rm -T workflow --resume RUN_ID
 
 Container `workflow` được xóa khi lệnh kết thúc. Hai MCP server tiếp tục chạy, còn tin nhắn và checkpoint ở lại trong PostgreSQL.
 
+Nếu một MCP server mất kết nối, workflow giữ quyền điều phối và tự chờ MCP sẵn sàng trong khi container `workflow` còn chạy. Khi kết nối lại được, nó đọc checkpoint từ PostgreSQL và chỉ chạy các lượt chưa lưu, trên cùng `run_id`. Compose mặc định chờ đến khi MCP quay lại. Đặt `MCP_RECOVERY_TIMEOUT` thành số giây dương để giới hạn thời gian khôi phục tính từ lỗi kết nối đầu tiên, hoặc đặt `0` để tắt tự khôi phục. Nếu hết hạn hoặc container `workflow` đã dừng, dùng `--resume RUN_ID` sau khi MCP sẵn sàng.
+
 ### Kiểm tra khôi phục khi MCP server dừng
 
 Chạy bài thử trên máy host với Docker Desktop, stack Compose đã dựng và Ollama tại `127.0.0.1:11434`:
@@ -74,9 +76,9 @@ Chạy bài thử trên máy host với Docker Desktop, stack Compose đã dựn
 python3 tests/smoke_compose_resume.py
 ```
 
-Bài thử tạo một workflow riêng và dùng proxy HTTP tạm trên localhost để đọc phản hồi thật từ Ollama. Ngay khi Ollama phát đoạn văn bản đầu tiên của reviewer, script gửi `SIGKILL` cho `mcp-b`. Reviewer nhận phần trả lời từ Ollama sau khi server đã dừng và không đăng được tin qua MCP. Script dùng `--status` để kiểm tra lượt tiếp theo là reviewer và đối chiếu hai tin đã lưu trong PostgreSQL.
+Bài thử tạo một workflow riêng và dùng proxy HTTP tạm trên localhost để đọc phản hồi thật từ Ollama. Ngay khi Ollama phát đoạn văn bản đầu tiên của reviewer, script gửi `SIGKILL` cho `mcp-b`. Reviewer nhận phần trả lời từ Ollama sau khi server đã dừng và không đăng được tin qua MCP. Script đợi workflow báo đang chờ MCP, rồi dùng `--status` để kiểm tra lượt tiếp theo là reviewer và đối chiếu hai tin đã lưu trong PostgreSQL.
 
-Sau khi bật lại `mcp-b`, script chạy `--resume` với cùng `run_id`. Bài thử xác nhận chỉ reviewer và tester được khởi chạy, lịch sử có đúng bốn tin theo thứ tự và nội dung hai tin đầu giữ nguyên. Lần resume thứ hai xác nhận phiên đã hoàn thành và lịch sử vẫn như cũ.
+Script bật lại `mcp-b`. Tiến trình workflow ban đầu tự tiếp tục với cùng `run_id`. Bài thử xác nhận chỉ reviewer và tester được khởi chạy lại, lịch sử có đúng bốn tin theo thứ tự và nội dung hai tin đầu giữ nguyên.
 
 ## Cài đặt ngoài Docker
 

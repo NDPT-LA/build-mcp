@@ -67,7 +67,15 @@ services:
         condition: service_healthy
       mcp-b:
         condition: service_healthy
-    entrypoint: ["python", "workflow.py", "--mcp-url", "http://mcp-a:8765/mcp", "--mcp-url", "http://mcp-b:8765/mcp"]
+    entrypoint:
+      - python
+      - workflow.py
+      - --mcp-url
+      - http://mcp-a:8765/mcp
+      - --mcp-url
+      - http://mcp-b:8765/mcp
+      - --recovery-timeout
+      - "${MCP_RECOVERY_TIMEOUT:--1}"
 
 volumes:
   postgres-data:

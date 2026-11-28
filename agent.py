@@ -6,17 +6,36 @@ from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 
-from httpx2 import AsyncClient, Client as HTTPClient, HTTPError, Timeout
+from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
+from httpx2 import AsyncClient, Client as HTTPClient, HTTPError, Timeout, TransportError
 from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.client.subscriptions import ResourceUpdated, SubscriptionLost
 from mcp.shared.exceptions import MCPError
+from mcp.types import CONNECTION_CLOSED, INVALID_REQUEST, REQUEST_TIMEOUT
 
 from channel_resource import channel_uri
 from supervisor import watch_workflow_parent
 
 PAGE_SIZE = 20
 CONTEXT_MESSAGES = 20
+MCP_UNAVAILABLE_EXIT = 75
+MCP_TRANSPORT_ERRORS = (TransportError, BrokenResourceError, ClosedResourceError, EndOfStream)
+
+
+class MCPConnectionLost(RuntimeError):
+    """The MCP request needs a new connection or session."""
+
+
+def _is_connection_loss(error: BaseException) -> bool:
+    if isinstance(error, BaseExceptionGroup):
+        return all(_is_connection_loss(child) for child in error.exceptions)
+    if isinstance(error, MCP_TRANSPORT_ERRORS):
+        return True
+    return isinstance(error, MCPError) and (
+        error.code in (CONNECTION_CLOSED, REQUEST_TIMEOUT)
+        or (error.code == INVALID_REQUEST and error.message in ("Session not found", "Session terminated"))
+    )
 
 
 def generate_reply(model: str, instruction: str, history: list[dict[str, str]]) -> str:
@@ -61,10 +80,15 @@ def generate_reply(model: str, instruction: str, history: list[dict[str, str]]) 
 @asynccontextmanager
 async def connect_mcp(url: str, token: str | None) -> AsyncIterator[Client]:
     headers = {"Authorization": f"Bearer {token}"} if token else None
-    async with AsyncClient(headers=headers, trust_env=False, timeout=Timeout(5.0, read=None)) as http:
-        transport = streamable_http_client(url, http_client=http)
-        async with Client(transport, read_timeout_seconds=10) as client:
-            yield client
+    try:
+        async with AsyncClient(headers=headers, trust_env=False, timeout=Timeout(5.0, read=None)) as http:
+            transport = streamable_http_client(url, http_client=http)
+            async with Client(transport, read_timeout_seconds=10) as client:
+                yield client
+    except (BaseExceptionGroup, MCPError, *MCP_TRANSPORT_ERRORS) as error:
+        if not _is_connection_loss(error):
+            raise
+        raise MCPConnectionLost(f"Lost MCP connection to {url}.") from error
 
 
 async def call_tool(client: Client, name: str, arguments: dict[str, str | int]):
@@ -190,10 +214,11 @@ def run_cli(coroutine, parser: argparse.ArgumentParser) -> None:
         error = errors
         while isinstance(error, BaseExceptionGroup) and len(error.exceptions) == 1:
             error = error.exceptions[0]
-        failure = str(error)
+        failure = error
 
     if failure is not None:
-        parser.exit(1, f"{failure}\n")
+        status = MCP_UNAVAILABLE_EXIT if isinstance(failure, MCPConnectionLost) else 1
+        parser.exit(status, f"{failure}\n")
 
 
 if __name__ == "__main__":

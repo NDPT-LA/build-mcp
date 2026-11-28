@@ -9,7 +9,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, closing
 from pathlib import Path
 
 from access import AccessStore, Permission
-from agent import call_tool, connect_mcp, iter_messages, run_cli
+from agent import MCP_UNAVAILABLE_EXIT, MCPConnectionLost, call_tool, connect_mcp, iter_messages, run_cli
 from runs import RUN_LEASE_SECONDS, Role, RunStore, WorkflowRun
 from database import POSTGRES_ENV, Database, add_database_arguments, database_from_args
 
@@ -76,6 +76,8 @@ async def run_agent(url: str, run: WorkflowRun, role: Role, token: str) -> None:
         status = await process.wait()
     finally:
         await stop(process)
+    if status == MCP_UNAVAILABLE_EXIT:
+        raise MCPConnectionLost(f"Agent {role.name} lost its MCP connection to {url}.")
     if status != 0:
         raise RuntimeError(f"Agent {role.name} exited with status {status}.")
 
@@ -159,10 +161,59 @@ async def execute_run(
             print(json.dumps(history, ensure_ascii=False, indent=2))
 
 
+async def wait_for_mcp(mcp_urls: list[str], deadline: float | None) -> None:
+    async def check_endpoint(url: str) -> None:
+        while True:
+            try:
+                async with asyncio.timeout(3), connect_mcp(url, None) as client:
+                    await client.list_tools()
+                return
+            except (MCPConnectionLost, TimeoutError):
+                await asyncio.sleep(1)
+
+    try:
+        async with asyncio.timeout_at(deadline), asyncio.TaskGroup() as checks:
+            for url in mcp_urls:
+                checks.create_task(check_endpoint(url))
+    except TimeoutError as error:
+        raise RuntimeError("MCP recovery timed out. Use --resume when the servers are ready.") from error
+
+
+async def execute_with_recovery(
+    store: RunStore, run: WorkflowRun, mcp_urls: list[str], recovery_timeout: int
+) -> None:
+    deadline = None
+    while True:
+        checkpoint = store.status(run)
+        if checkpoint["status"] == "completed":
+            return
+        completed = {step["agent"] for step in checkpoint["steps"] if step["position"] is not None}
+        retry = False
+        try:
+            await execute_run(run, completed, mcp_urls, store.database)
+        except* MCPConnectionLost:
+            if not recovery_timeout:
+                raise
+            retry = True
+
+        if not retry:
+            if store.status(run)["status"] != "completed":
+                raise RuntimeError(f"Workflow {run.id} vẫn còn lượt chưa ghi kết quả.")
+            return
+        if store.status(run)["status"] == "completed":
+            return
+
+        if deadline is None and recovery_timeout > 0:
+            deadline = asyncio.get_running_loop().time() + recovery_timeout
+        print(f"Waiting for MCP recovery for run {run.id}.", flush=True)
+        await wait_for_mcp(mcp_urls, deadline)
+        print(f"MCP ready. Continuing run {run.id} from PostgreSQL or SQLite checkpoints.", flush=True)
+
+
 async def run_workflow(
     task: str | None, port: int, db_path: Database | Path, *,
     peer_port: int | None = None, redis_url: str | None = None, resume: str | None = None,
-    mcp_urls: list[str] | None = None,
+    mcp_urls: list[str] | None = None, recovery_timeout: int = 0,
 ) -> None:
     if mcp_urls and peer_port is not None:
         raise RuntimeError("Existing MCP endpoints cannot be combined with --peer-port.")
@@ -186,7 +237,6 @@ async def run_workflow(
     token = store.claim(run.id)
     failure = None
     try:
-        completed = {step["agent"] for step in store.status(run)["steps"] if step["position"] is not None}
         async with asyncio.TaskGroup() as supervisor, AsyncExitStack() as local_servers:
             heartbeat = supervisor.create_task(keep_claim(store, run.id, token))
             try:
@@ -199,9 +249,7 @@ async def run_workflow(
                         )
                         if len(ports) > 1:
                             print(f"MCP server PID {server.pid}: {url}", flush=True)
-                await execute_run(run, completed, mcp_urls, store.database)
-                if store.status(run)["status"] != "completed":
-                    raise RuntimeError(f"Workflow {run.id} vẫn còn lượt chưa ghi kết quả.")
+                await execute_with_recovery(store, run, mcp_urls, recovery_timeout)
             finally:
                 heartbeat.cancel()
     except Exception as error:
@@ -223,7 +271,7 @@ async def main(args: argparse.Namespace) -> None:
 
         await run_workflow(
             args.task, args.port or 8766, database, peer_port=args.peer_port, redis_url=args.redis_url,
-            resume=args.resume, mcp_urls=args.mcp_url,
+            resume=args.resume, mcp_urls=args.mcp_url, recovery_timeout=args.recovery_timeout,
         )
 
 
@@ -239,6 +287,10 @@ if __name__ == "__main__":
     add_database_arguments(parser)
     parser.add_argument("--peer-port", type=int, help="Start a second MCP server on this port.")
     parser.add_argument("--redis-url", default=os.getenv("BUILD_MCP_REDIS_URL"))
+    parser.add_argument(
+        "--recovery-timeout", type=int, default=0, metavar="SECONDS",
+        help="Time budget for automatic MCP recovery. Use -1 to wait indefinitely or 0 to disable.",
+    )
     args = parser.parse_args()
     if args.resume is not None or args.status is not None:
         if args.task is not None:
@@ -252,5 +304,7 @@ if __name__ == "__main__":
         parser.error("peer-port must be between 1 and 65535")
     if args.mcp_url and args.peer_port is not None:
         parser.error("--mcp-url cannot be combined with --peer-port")
+    if args.recovery_timeout < -1:
+        parser.error("--recovery-timeout must be -1 or nonnegative")
 
     run_cli(main(args), parser)

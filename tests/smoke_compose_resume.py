@@ -7,7 +7,9 @@ from contextlib import contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from time import monotonic, sleep
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ("run", "--rm", "--no-deps", "-T")
@@ -15,12 +17,12 @@ REVIEWER_MODEL = "llama3.2:3b"
 TASK = "Thiết kế CLI ghi chú offline và kiểm thử trường hợp trùng tiêu đề."
 
 
-def compose(*args, check=True, input_text=None):
+def compose(*args, input_text=None):
     result = subprocess.run(
         ["docker", "compose", *args], cwd=ROOT, input=input_text, capture_output=True,
         text=True, timeout=360,
     )
-    if check and result.returncode:
+    if result.returncode:
         raise RuntimeError(f"docker compose {' '.join(args)} failed:\n{result.stdout}{result.stderr}")
     return result
 
@@ -116,40 +118,64 @@ def positions(rows):
     return [(row["position"], row["sender"]) for row in rows]
 
 
+def wait_for_recovery(process, log_path):
+    deadline = monotonic() + 180
+    while monotonic() < deadline:
+        log = log_path.read_text(encoding="utf-8")
+        if match := re.search(r"^Waiting for MCP recovery for run ([0-9a-f]{32})\.$", log, re.MULTILINE):
+            return match[1]
+        if process.poll() is not None:
+            break
+        sleep(0.2)
+    raise RuntimeError(f"Workflow did not wait for MCP recovery:\n{log_path.read_text(encoding='utf-8')}")
+
+
 def main():
     compose("up", "-d", "--wait", "--wait-timeout", "60", "mcp-a", "mcp-b")
-    try:
-        with interrupt_on_reviewer() as (url, interrupted, reviewer_replied):
-            result = compose(*WORKFLOW, "-e", f"BUILD_MCP_OLLAMA_URL={url}", "workflow", TASK, check=False)
-        match = re.search(r"^Run ID: ([0-9a-f]{32})$", result.stdout, re.MULTILINE)
-        require(match and interrupted.is_set() and reviewer_replied.is_set() and result.returncode != 0,
-                f"Expected a reviewer reply and a failed workflow after stopping mcp-b:\n"
-                f"{result.stdout}{result.stderr}")
-        run_id = match[1]
-        stopped = status(run_id)
-        before = history(stopped["channel"])
-        require(stopped["status"] == "failed" and stopped["next_agent"] == "reviewer",
-                f"Unexpected checkpoint after stopping mcp-b: {stopped}")
-        require(positions(before) == [(1, "user"), (2, "writer")], "Unexpected history before resume.")
-        print(f"{run_id}: failed, next=reviewer, {positions(before)}", flush=True)
-    finally:
-        compose("up", "-d", "--wait", "--wait-timeout", "60", "mcp-b")
+    with interrupt_on_reviewer() as (url, interrupted, reviewer_replied), TemporaryDirectory() as directory:
+        log_path = Path(directory) / "workflow.log"
+        with log_path.open("w", encoding="utf-8") as output:
+            process = subprocess.Popen(
+                ["docker", "compose", *WORKFLOW, "-e", f"BUILD_MCP_OLLAMA_URL={url}", "workflow", TASK],
+                cwd=ROOT, stdout=output, stderr=subprocess.STDOUT,
+            )
+            try:
+                try:
+                    run_id = wait_for_recovery(process, log_path)
+                    require(interrupted.is_set() and reviewer_replied.is_set(),
+                            "Expected a reviewer reply and an interrupted MCP connection.")
+                    stopped = status(run_id)
+                    before = history(stopped["channel"])
+                    require(stopped["status"] == "running" and stopped["next_agent"] == "reviewer",
+                            f"Unexpected checkpoint while mcp-b was down: {stopped}")
+                    require(positions(before) == [(1, "user"), (2, "writer")], "Unexpected history before recovery.")
+                    print(f"{run_id}: waiting for mcp-b, next=reviewer, {positions(before)}", flush=True)
+                finally:
+                    compose("up", "-d", "--wait", "--wait-timeout", "60", "mcp-b")
+                require(process.wait(timeout=180) == 0,
+                        f"Automatic recovery failed:\n{log_path.read_text(encoding='utf-8')}")
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=10)
+        log = log_path.read_text(encoding="utf-8")
 
-    resumed = compose(*WORKFLOW, "workflow", "--resume", run_id)
-    workers = re.findall(r"^\[(\w+)\] Worker PID \d+$", resumed.stdout, re.MULTILINE)
-    require(sorted(workers) == ["reviewer", "tester"], f"Unexpected workers after resume: {workers}")
+    run_ids = re.findall(r"^Run ID: ([0-9a-f]{32})$", log, re.MULTILINE)
+    require(run_ids == [run_id], f"Expected exactly one run ID: {run_ids}")
+    marker = f"MCP ready. Continuing run {run_id} from PostgreSQL or SQLite checkpoints."
+    require(marker in log, f"Missing automatic continuation for {run_id}.")
+    resumed_log = log.split(marker, 1)[1]
+    workers = re.findall(r"^\[(\w+)\] Worker PID \d+$", resumed_log, re.MULTILINE)
+    require(sorted(workers) == ["reviewer", "tester"], f"Unexpected workers after recovery: {workers}")
     finished = status(run_id)
     after = history(finished["channel"])
     require(finished["status"] == "completed" and finished["channel"] == stopped["channel"],
-            f"Unexpected checkpoint after resume: {finished}")
+            f"Unexpected checkpoint after recovery: {finished}")
     expected = [(1, "user"), (2, "writer"), (3, "reviewer"), (4, "tester")]
     require(positions(after) == expected and after[:2] == before, "Missing, duplicated or changed messages.")
 
-    repeated = compose(*WORKFLOW, "workflow", "--resume", run_id)
-    require("Worker PID" not in repeated.stdout and history(finished["channel"]) == after,
-            "Resuming a completed run started a worker or changed history.")
     print(f"{run_id}: completed, workers={sorted(workers)}, messages={positions(after)}")
-    print("Resuming again started no workers and left all four messages unchanged.")
+    print("The original workflow process finished without a --resume command or duplicate messages.")
 
 
 if __name__ == "__main__":

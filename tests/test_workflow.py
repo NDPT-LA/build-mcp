@@ -59,9 +59,14 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                 })
 
         output = io.StringIO()
-        with patch("workflow.run_agent", side_effect=fake_agent), redirect_stdout(output):
+        with (
+            patch("workflow.run_agent", side_effect=fake_agent),
+            patch("workflow.wait_for_mcp") as wait_for_mcp,
+            redirect_stdout(output),
+        ):
             with self.assertRaises(ExceptionGroup):
-                await run_workflow("Task", port, self.db_path)
+                await run_workflow("Task", port, self.db_path, recovery_timeout=10)
+            wait_for_mcp.assert_not_awaited()
             run_id = output.getvalue().splitlines()[0].removeprefix("Run ID: ")
             store = RunStore(self.db_path)
             run = store.get(run_id)
@@ -89,6 +94,28 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(json.loads(status)["status"], "completed")
         self.assertIsNone(json.loads(status)["next_agent"])
+
+    async def test_recovery_timeout_preserves_checkpoint_and_releases_claim(self):
+        store = RunStore(self.db_path)
+        run = store.create("Task", ROLES)
+        messages = MessageStore(self.db_path)
+        messages.append(run.channel, "user", run.task, request_id=run.request_id("user"))
+
+        with socket.socket() as unavailable, redirect_stdout(io.StringIO()):
+            unavailable.bind(("127.0.0.1", 0))
+            port = unavailable.getsockname()[1]
+            with self.assertRaises(ExceptionGroup):
+                await run_workflow(
+                    None, port, self.db_path, resume=run.id,
+                    mcp_urls=[f"http://127.0.0.1:{port}/mcp"], recovery_timeout=1,
+                )
+
+        checkpoint = store.status(run)
+        self.assertEqual(checkpoint["status"], "failed")
+        self.assertIn("MCP recovery timed out", checkpoint["last_error"])
+        self.assertEqual(checkpoint["next_agent"], "writer")
+        self.assertEqual(messages.last_position(run.channel), 1)
+        self.assertTrue(store.claim(run.id))
 
     def test_run_checkpoints_follow_request_ids(self):
         store = RunStore(self.db_path)
