@@ -1,10 +1,12 @@
 name: build-mcp-compose
 
+x-postgres-dsn: &postgres-dsn postgresql://build_mcp:local-demo-password@postgres:5432/build_mcp
+
 x-mcp: &mcp
   image: build-mcp:local
   build: .
   environment:
-    BUILD_MCP_POSTGRES_DSN: postgresql://build_mcp:local-demo-password@postgres:5432/build_mcp
+    BUILD_MCP_POSTGRES_DSN: *postgres-dsn
     BUILD_MCP_REDIS_URL: redis://redis:6379/0
   depends_on:
     postgres:
@@ -51,6 +53,21 @@ services:
     command: ["python", "server.py", "--http", "--host", "0.0.0.0", "--allowed-host", "mcp-b:8765"]
     ports:
       - "127.0.0.1:${MCP_B_PORT:-18766}:8765"
+
+  workflow:
+    profiles: [workflow]
+    image: build-mcp:local
+    build: .
+    init: true
+    environment:
+      BUILD_MCP_POSTGRES_DSN: *postgres-dsn
+      BUILD_MCP_OLLAMA_URL: ${BUILD_MCP_OLLAMA_URL:-http://host.docker.internal:11434}
+    depends_on:
+      mcp-a:
+        condition: service_healthy
+      mcp-b:
+        condition: service_healthy
+    entrypoint: ["python", "workflow.py", "--mcp-url", "http://mcp-a:8765/mcp", "--mcp-url", "http://mcp-b:8765/mcp"]
 
 volumes:
   postgres-data:

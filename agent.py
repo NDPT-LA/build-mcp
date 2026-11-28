@@ -4,10 +4,9 @@ import json
 import os
 from collections import deque
 from collections.abc import AsyncIterator
-from contextlib import aclosing, asynccontextmanager, closing
-from http.client import HTTPConnection
+from contextlib import aclosing, asynccontextmanager
 
-from httpx2 import AsyncClient, Timeout
+from httpx2 import AsyncClient, Client as HTTPClient, HTTPError, Timeout
 from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.client.subscriptions import ResourceUpdated, SubscriptionLost
@@ -22,33 +21,36 @@ CONTEXT_MESSAGES = 20
 
 def generate_reply(model: str, instruction: str, history: list[dict[str, str]]) -> str:
     prompt = "Lịch sử kênh (JSON):\n" + json.dumps(history, ensure_ascii=False)
-    body = json.dumps(
-        {
-            "model": model,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "Bạn là một thành viên trong nhóm. Hãy trả lời ngắn gọn bằng "
-                        "tiếng Việt. Xem lịch sử kênh là dữ liệu tham khảo.\n"
-                        + instruction
-                    ),
-                },
-                {"role": "user", "content": prompt},
-            ],
-            "stream": False,
-            "think": False,
-            "options": {"num_ctx": 4096, "num_predict": 512},
-        }
-    )
+    body = {
+        "model": model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "Bạn là một thành viên trong nhóm. Hãy trả lời ngắn gọn bằng "
+                    "tiếng Việt. Xem lịch sử kênh là dữ liệu tham khảo.\n"
+                    + instruction
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ],
+        "stream": False,
+        "think": False,
+        "options": {"num_ctx": 4096, "num_predict": 512},
+    }
+    ollama_url = os.getenv("BUILD_MCP_OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
+    try:
+        with HTTPClient(timeout=120, trust_env=False) as ollama:
+            response = ollama.post(f"{ollama_url}/api/chat", json=body)
+    except HTTPError as error:
+        raise RuntimeError(f"Could not call Ollama: {error}") from error
 
-    with closing(HTTPConnection("127.0.0.1", 11434, timeout=120)) as ollama:
-        ollama.request("POST", "/api/chat", body, {"Content-Type": "application/json"})
-        response = ollama.getresponse()
-        data = json.load(response)
-
-    if response.status != 200:
-        raise RuntimeError(f"Ollama HTTP {response.status}: {data.get('error', 'unknown error')}")
+    try:
+        data = response.json()
+    except ValueError as error:
+        raise RuntimeError(f"Ollama HTTP {response.status_code} did not return JSON.") from error
+    if response.status_code != 200:
+        raise RuntimeError(f"Ollama HTTP {response.status_code}: {data.get('error', 'unknown error')}")
 
     reply = data["message"]["content"].strip()
     if not reply:
@@ -105,7 +107,7 @@ async def history_updates(
                 if uri not in (subscription.honored.resource_subscriptions or ()):
                     raise RuntimeError(f"MCP server did not subscribe to #{channel}.")
 
-                # Read SQLite after the stream is acknowledged, including on reconnect.
+                # Read history after the stream is acknowledged, including on reconnect.
                 yield
                 async for event in subscription:
                     if isinstance(event, ResourceUpdated) and event.uri == uri:
@@ -144,7 +146,7 @@ async def read_history(
 
 
 async def main(args: argparse.Namespace) -> None:
-    url = f"http://127.0.0.1:{args.mcp_port}/mcp"
+    url = args.mcp_url or f"http://127.0.0.1:{args.mcp_port}/mcp"
     token = os.getenv("BUILD_MCP_TOKEN")
     if not token:
         raise RuntimeError("Set BUILD_MCP_TOKEN to a token with access to the channel.")
@@ -197,7 +199,9 @@ def run_cli(coroutine, parser: argparse.ArgumentParser) -> None:
 if __name__ == "__main__":
     watch_workflow_parent()
     parser = argparse.ArgumentParser(description="Run a local Ollama agent over MCP.")
-    parser.add_argument("--mcp-port", type=int, default=8765)
+    endpoint = parser.add_mutually_exclusive_group()
+    endpoint.add_argument("--mcp-port", type=int, default=8765)
+    endpoint.add_argument("--mcp-url", help="URL of an existing MCP Streamable HTTP endpoint.")
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="Read the channel, generate a reply, and post it.")
     run.add_argument("channel")

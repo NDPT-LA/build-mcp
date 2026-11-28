@@ -8,7 +8,7 @@ Build MCP là MCP server viết bằng Python cho phép user và agent đăng ti
 - **Lịch sử bền vững** — PostgreSQL dùng chung cho nhiều server hoặc SQLite cho một máy. `request_id` chống ghi trùng khi gửi lại.
 - **Thông báo và phục hồi** — Redis Streams chuyển tín hiệu giữa các server. Transactional outbox lưu mục chờ khi Redis gián đoạn.
 
-[Chạy bằng Docker Compose](#chạy-bằng-docker-compose) · [Chạy với Ollama](#chạy-tự-động-với-ollama) · [Cấu hình PostgreSQL và Redis](#postgresql-và-redis) · [Giấy phép MIT](LICENSE)
+[Chạy bằng Docker Compose](#chạy-bằng-docker-compose) · [Workflow Ollama trong Compose](#chạy-workflow-ollama-trong-compose) · [Cấu hình PostgreSQL và Redis](#postgresql-và-redis) · [Giấy phép MIT](LICENSE)
 
 ## Chạy bằng Docker Compose
 
@@ -38,6 +38,33 @@ Shared history verified on both servers. Channel: compose-smoke-…
 ```
 
 Dừng stack bằng `docker compose down`. Volume PostgreSQL giữ lịch sử qua lần khởi động tiếp theo.
+
+### Chạy workflow Ollama trong Compose
+
+Khởi động Ollama trên máy host và kiểm tra ba model. Chạy các lệnh `ollama pull` cho những model còn thiếu.
+
+```sh
+ollama list
+ollama pull gemma3:4b
+ollama pull llama3.2:3b
+ollama pull qwen3.5:2b
+
+docker compose up -d --build --wait
+docker compose run --rm -T workflow "Thiết kế CLI quản lý việc cá nhân chạy offline"
+```
+
+Container `workflow` tạo kênh và token theo kênh trong PostgreSQL, rồi khởi chạy ba agent. User, writer và tester dùng `mcp-a`. Reviewer dùng `mcp-b`. Các agent đợi tin của lượt trước qua subscription MCP, đọc lịch sử theo vị trí, gọi `/api/chat` trên Ollama rồi đăng phản hồi lại cùng kênh.
+
+Trên Docker Desktop, container gọi Ollama trên host qua `http://host.docker.internal:11434`. Với cấu hình khác, đặt `BUILD_MCP_OLLAMA_URL` thành URL mà container có thể truy cập. [Kết nối từ Docker Desktop đến host](https://docs.docker.com/desktop/features/networking/networking-how-tos/#connect-a-container-to-a-service-on-the-host)
+
+Sao chép giá trị `Run ID` để xem trạng thái hoặc tiếp tục một lượt đang dở:
+
+```sh
+docker compose run --rm -T workflow --status RUN_ID
+docker compose run --rm -T workflow --resume RUN_ID
+```
+
+Container `workflow` được xóa khi lệnh kết thúc. Hai MCP server tiếp tục chạy, còn tin nhắn và checkpoint ở lại trong PostgreSQL.
 
 ## Cài đặt ngoài Docker
 
@@ -84,7 +111,9 @@ uv run --locked workflow.py --resume RUN_ID
 
 `--status` đọc trực tiếp từ database đã chọn và in JSON gồm trạng thái, `next_agent`, vị trí các tin đã hoàn thành và lỗi lần chạy gần nhất nếu phiên đang lỗi. Lệnh này chạy khi MCP server và Ollama đã tắt. Cả ba thao tác tạo, xem và tiếp tục cần dùng cùng database.
 
-Mỗi lượt có một `request_id` cố định theo `run_id` và vai trò. Mỗi lần chạy hoặc tiếp tục, workflow cấp cho user và từng agent một token tạm thời chỉ dùng được trên kênh của phiên. Workflow thu hồi các token khi kết thúc. Token có thời hạn để tự hết hiệu lực nếu tiến trình điều phối bị dừng đột ngột. Khi tiếp tục, workflow chỉ khởi động những agent chưa lưu kết quả. Một lượt Ollama đang dở được chạy lại; kết quả đã lưu được dùng lại. Nếu dùng hai tiến trình MCP, truyền lại `--peer-port` và cấu hình Redis khi tiếp tục.
+Mỗi lượt có một `request_id` cố định theo `run_id` và vai trò. Mỗi lần chạy hoặc tiếp tục, workflow cấp cho user và từng agent một token tạm thời chỉ dùng được trên kênh của phiên. Workflow thu hồi các token khi kết thúc. Token có thời hạn để tự hết hiệu lực nếu tiến trình điều phối bị dừng đột ngột. Khi tiếp tục, workflow chỉ khởi động những agent chưa lưu kết quả. Một lượt Ollama đang dở được chạy lại; kết quả đã lưu được dùng lại. Nếu workflow tự mở hai tiến trình MCP, truyền lại `--peer-port` và cấu hình Redis khi tiếp tục.
+
+Để dùng MCP server đã chạy sẵn, truyền `--mcp-url URL` cho từng endpoint. Workflow và các server cần dùng chung database để đọc đúng kênh, token và checkpoint.
 
 Database lưu quyền điều phối phiên trong 10 giây và tiến trình điều phối gia hạn quyền khi còn chạy. Khi worker lỗi, tiến trình điều phối lưu lỗi và nhả quyền. Nếu tiến trình điều phối bị tắt đột ngột, các tiến trình con tự dừng khi mất kết nối với nó và phiên có thể tiếp tục sau khi quyền cũ hết hạn.
 
@@ -243,7 +272,7 @@ flowchart LR
     MCP_B <-->|"Tín hiệu tin mới"| Redis
 ```
 
-Trong mỗi lượt chạy model, [agent.py](agent.py) đọc tối đa 20 tin mỗi yêu cầu MCP. Khi chờ một người gửi, agent tiếp tục từ vị trí cuối đã đọc. Agent đưa tối đa 20 tin vào prompt, giữ lại tin kích hoạt lượt nếu tin đó đã ra khỏi cửa sổ gần nhất. Agent gọi Ollama tại `127.0.0.1:11434` rồi đăng phản hồi vào cùng kênh. Giới hạn 20 tính theo số tin, còn cửa sổ ngữ cảnh của model là 4.096 token. [Kiến trúc MCP](https://modelcontextprotocol.io/docs/learn/architecture) · [Ollama Chat API](https://docs.ollama.com/api/chat)
+Trong mỗi lượt chạy model, [agent.py](agent.py) đọc tối đa 20 tin mỗi yêu cầu MCP. Khi chờ một người gửi, agent tiếp tục từ vị trí cuối đã đọc. Agent đưa tối đa 20 tin vào prompt, giữ lại tin kích hoạt lượt nếu tin đó đã ra khỏi cửa sổ gần nhất. Agent gọi Ollama tại `BUILD_MCP_OLLAMA_URL`, mặc định là `http://127.0.0.1:11434` ngoài Compose, rồi đăng phản hồi vào cùng kênh. Giới hạn 20 tính theo số tin, còn cửa sổ ngữ cảnh của model là 4.096 token. [Kiến trúc MCP](https://modelcontextprotocol.io/docs/learn/architecture) · [Ollama Chat API](https://docs.ollama.com/api/chat)
 
 ## Giấy phép
 

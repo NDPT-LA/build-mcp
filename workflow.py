@@ -62,9 +62,9 @@ async def wait_until_listening(server: asyncio.subprocess.Process, port: int) ->
     raise RuntimeError(f"MCP server did not start on port {port}.")
 
 
-async def run_agent(port: int, run: WorkflowRun, role: Role, token: str) -> None:
+async def run_agent(url: str, run: WorkflowRun, role: Role, token: str) -> None:
     process = await asyncio.create_subprocess_exec(
-        sys.executable, str(ROOT / "agent.py"), "--mcp-port", str(port),
+        sys.executable, str(ROOT / "agent.py"), "--mcp-url", url,
         "run", run.channel, role.name, "--model", role.model,
         "--instruction", role.instruction, "--after", role.after,
         "--request-id", run.request_id(role.name),
@@ -122,9 +122,9 @@ async def keep_claim(store: RunStore, run_id: str, token: str) -> None:
 
 
 async def execute_run(
-    run: WorkflowRun, completed: set[str], ports: list[int], db_path: Database | Path, redis_url: str | None
+    run: WorkflowRun, completed: set[str], mcp_urls: list[str], database: Database
 ) -> None:
-    access = AccessStore(db_path)
+    access = AccessStore(database)
     async with AsyncExitStack() as resources:
         def issue_run_token(name: str, kind: str, permissions: Permission) -> str:
             credential = access.issue(name, kind, ttl_seconds=900)
@@ -132,24 +132,19 @@ async def execute_run(
             access.grant(credential.id, run.channel, permissions)
             return credential.token
 
-        for server_port in ports:
-            server = await resources.enter_async_context(start_server(server_port, db_path, redis_url))
-            if len(ports) > 1:
-                print(f"MCP server PID {server.pid}: http://127.0.0.1:{server_port}/mcp", flush=True)
-
         user_token = issue_run_token("user", "user", Permission.READ | Permission.POST)
-        async with connect_mcp(f"http://127.0.0.1:{ports[0]}/mcp", user_token) as client:
+        async with connect_mcp(mcp_urls[0], user_token) as client:
             async with asyncio.TaskGroup() as workers:
                 for index, role in enumerate(run.roles):
                     if role.name in completed:
                         continue
-                    agent_port = ports[index % len(ports)]
-                    if len(ports) > 1:
-                        print(f"[{role.name}] MCP port {agent_port}", flush=True)
+                    agent_url = mcp_urls[index % len(mcp_urls)]
+                    if len(mcp_urls) > 1:
+                        print(f"[{role.name}] MCP endpoint {agent_url}", flush=True)
                     token = issue_run_token(
                         role.name, "agent", Permission.READ | Permission.POST | Permission.WATCH
                     )
-                    workers.create_task(run_agent(agent_port, run, role, token))
+                    workers.create_task(run_agent(agent_url, run, role, token))
 
                 if "user" not in completed:
                     await call_tool(client, "post_message", {
@@ -167,7 +162,10 @@ async def execute_run(
 async def run_workflow(
     task: str | None, port: int, db_path: Database | Path, *,
     peer_port: int | None = None, redis_url: str | None = None, resume: str | None = None,
+    mcp_urls: list[str] | None = None,
 ) -> None:
+    if mcp_urls and peer_port is not None:
+        raise RuntimeError("Existing MCP endpoints cannot be combined with --peer-port.")
     if peer_port is not None and (not redis_url or peer_port == port):
         raise RuntimeError("A second MCP server requires Redis and a different port.")
 
@@ -189,11 +187,19 @@ async def run_workflow(
     failure = None
     try:
         completed = {step["agent"] for step in store.status(run)["steps"] if step["position"] is not None}
-        ports = [port] if peer_port is None else [port, peer_port]
-        async with asyncio.TaskGroup() as supervisor:
+        async with asyncio.TaskGroup() as supervisor, AsyncExitStack() as local_servers:
             heartbeat = supervisor.create_task(keep_claim(store, run.id, token))
             try:
-                await execute_run(run, completed, ports, store.database, redis_url)
+                if not mcp_urls:
+                    ports = [port] if peer_port is None else [port, peer_port]
+                    mcp_urls = [f"http://127.0.0.1:{server_port}/mcp" for server_port in ports]
+                    for server_port, url in zip(ports, mcp_urls):
+                        server = await local_servers.enter_async_context(
+                            start_server(server_port, store.database, redis_url)
+                        )
+                        if len(ports) > 1:
+                            print(f"MCP server PID {server.pid}: {url}", flush=True)
+                await execute_run(run, completed, mcp_urls, store.database)
                 if store.status(run)["status"] != "completed":
                     raise RuntimeError(f"Workflow {run.id} vẫn còn lượt chưa ghi kết quả.")
             finally:
@@ -216,8 +222,8 @@ async def main(args: argparse.Namespace) -> None:
             return
 
         await run_workflow(
-            args.task, args.port, database, peer_port=args.peer_port, redis_url=args.redis_url,
-            resume=args.resume,
+            args.task, args.port or 8766, database, peer_port=args.peer_port, redis_url=args.redis_url,
+            resume=args.resume, mcp_urls=args.mcp_url,
         )
 
 
@@ -227,7 +233,9 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--resume", metavar="RUN_ID", help="Continue an existing workflow.")
     mode.add_argument("--status", metavar="RUN_ID", help="Show the state of an existing workflow.")
-    parser.add_argument("--port", type=int, default=8766, help="Port for the workflow's MCP server.")
+    endpoints = parser.add_mutually_exclusive_group()
+    endpoints.add_argument("--port", type=int, help="Port for a local MCP server (default: 8766).")
+    endpoints.add_argument("--mcp-url", action="append", help="Existing MCP endpoint. Repeat for multiple servers.")
     add_database_arguments(parser)
     parser.add_argument("--peer-port", type=int, help="Start a second MCP server on this port.")
     parser.add_argument("--redis-url", default=os.getenv("BUILD_MCP_REDIS_URL"))
@@ -237,10 +245,12 @@ if __name__ == "__main__":
             parser.error("task cannot be used with --resume or --status")
     elif args.task is None or not args.task.strip():
         parser.error("provide a task, --resume RUN_ID, or --status RUN_ID")
-    if not 1 <= args.port <= 65535:
+    if args.port is not None and not 1 <= args.port <= 65535:
         parser.error("port must be between 1 and 65535")
 
     if args.peer_port is not None and not 1 <= args.peer_port <= 65535:
         parser.error("peer-port must be between 1 and 65535")
+    if args.mcp_url and args.peer_port is not None:
+        parser.error("--mcp-url cannot be combined with --peer-port")
 
     run_cli(main(args), parser)

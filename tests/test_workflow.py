@@ -47,9 +47,9 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         children = []
         interrupt = True
 
-        async def fake_agent(agent_port, run, role, token):
+        async def fake_agent(agent_url, run, role, token):
             children.append(role.name)
-            async with connect_mcp(f"http://127.0.0.1:{agent_port}/mcp", token) as client:
+            async with connect_mcp(agent_url, token) as client:
                 await read_history(client, run.channel, role.after)
                 if role.name == "reviewer" and interrupt:
                     raise RuntimeError("Agent reviewer stopped.")
