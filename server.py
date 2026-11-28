@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import json
+import os
 from pathlib import Path
 
 from anyio import CancelScope, to_thread
@@ -8,11 +9,16 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from channel_resource import CHANNEL_RESOURCE, channel_uri
+from redis_bus import NotificationUnavailable, RedisSubscriptionBus
 from storage import DEFAULT_DB_PATH, Message, MessageStore
 
 
-def create_server(store: MessageStore) -> MCPServer:
-    mcp = MCPServer("build-mcp")
+def create_server(store: MessageStore, redis_url: str | None = None) -> MCPServer:
+    if redis_url:
+        bus = RedisSubscriptionBus(redis_url, store.db_path)
+        mcp = MCPServer("build-mcp", subscriptions=bus, lifespan=bus.lifespan)
+    else:
+        mcp = MCPServer("build-mcp")
 
     @mcp.tool()
     def word_count(text: str) -> int:
@@ -35,7 +41,12 @@ def create_server(store: MessageStore) -> MCPServer:
         # Once the write starts, let it commit and publish even if the caller disconnects.
         with CancelScope(shield=True):
             position = await to_thread.run_sync(store.append, channel, sender, text)
-            await ctx.notify_resource_updated(channel_uri(channel))
+            try:
+                await ctx.notify_resource_updated(channel_uri(channel))
+            except NotificationUnavailable as error:
+                raise ToolError(
+                    f"Message saved at position {position}, but Redis did not confirm the notification."
+                ) from error
         return position
 
     @mcp.tool()
@@ -62,8 +73,12 @@ if __name__ == "__main__":
     parser.add_argument("--http", action="store_true", help="Share a server on localhost.")
     parser.add_argument("--port", type=int, default=8765, help="Port for Streamable HTTP.")
     parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="SQLite history file.")
+    parser.add_argument(
+        "--redis-url", default=os.getenv("BUILD_MCP_REDIS_URL"),
+        help="Redis URL for sharing notifications between MCP processes.",
+    )
     args = parser.parse_args()
-    mcp = create_server(MessageStore(args.db))
+    mcp = create_server(MessageStore(args.db), args.redis_url)
 
     if args.http:
         mcp.run(transport="streamable-http", host="127.0.0.1", port=args.port)

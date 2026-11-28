@@ -1,8 +1,11 @@
 import argparse
 import asyncio
 import json
+import os
 import socket
 import sys
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -75,8 +78,10 @@ async def run_agent(
         raise RuntimeError(f"Agent {name} exited with status {status}.")
 
 
-async def run_workflow(task: str, port: int, db_path: Path) -> None:
-    channel = f"ke-hoach-{uuid4().hex[:12]}"
+@asynccontextmanager
+async def start_server(
+    port: int, db_path: Path, redis_url: str | None
+) -> AsyncIterator[asyncio.subprocess.Process]:
     with socket.socket() as probe:
         # Match the HTTP server's socket behavior when a previous run left TIME_WAIT entries.
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -88,15 +93,39 @@ async def run_workflow(task: str, port: int, db_path: Path) -> None:
     server = await asyncio.create_subprocess_exec(
         sys.executable, str(ROOT / "server.py"), "--http", "--port", str(port),
         "--db", str(db_path),
+        env={**os.environ, "BUILD_MCP_REDIS_URL": redis_url or ""},
         stdout=asyncio.subprocess.DEVNULL,
     )
     try:
         await wait_until_listening(server, port)
+        yield server
+    finally:
+        await stop(server)
+
+
+async def run_workflow(
+    task: str, port: int, db_path: Path, *,
+    peer_port: int | None = None, redis_url: str | None = None,
+) -> None:
+    if peer_port is not None and (not redis_url or peer_port == port):
+        raise RuntimeError("A second MCP server requires Redis and a different port.")
+
+    ports = [port] if peer_port is None else [port, peer_port]
+    channel = f"ke-hoach-{uuid4().hex[:12]}"
+    async with AsyncExitStack() as servers:
+        for server_port in ports:
+            server = await servers.enter_async_context(start_server(server_port, db_path, redis_url))
+            if peer_port is not None:
+                print(f"MCP server PID {server.pid}: http://127.0.0.1:{server_port}/mcp", flush=True)
+
         print(f"Kênh workflow: {channel}", flush=True)
         async with Client(f"http://127.0.0.1:{port}/mcp", read_timeout_seconds=10) as client:
             async with asyncio.TaskGroup() as workers:
-                for role in ROLES:
-                    workers.create_task(run_agent(port, channel, *role))
+                for index, role in enumerate(ROLES):
+                    agent_port = ports[index % len(ports)]
+                    if peer_port is not None:
+                        print(f"[{role[0]}] MCP port {agent_port}", flush=True)
+                    workers.create_task(run_agent(agent_port, channel, *role))
 
                 await call_tool(client, "post_message", {
                     "channel": channel, "sender": "user", "text": task,
@@ -105,8 +134,6 @@ async def run_workflow(task: str, port: int, db_path: Path) -> None:
             history = [message async for message in iter_messages(client, channel)]
             print("\nLịch sử qua MCP")
             print(json.dumps(history, ensure_ascii=False, indent=2))
-    finally:
-        await stop(server)
 
 
 if __name__ == "__main__":
@@ -114,10 +141,20 @@ if __name__ == "__main__":
     parser.add_argument("task", help="Task brief shared with all agents.")
     parser.add_argument("--port", type=int, default=8766, help="Port for the workflow's MCP server.")
     parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="SQLite history file.")
+    parser.add_argument("--peer-port", type=int, help="Start a second MCP server on this port.")
+    parser.add_argument("--redis-url", default=os.getenv("BUILD_MCP_REDIS_URL"))
     args = parser.parse_args()
     if not args.task.strip():
         parser.error("task must be non-empty")
     if not 1 <= args.port <= 65535:
         parser.error("port must be between 1 and 65535")
 
-    run_cli(run_workflow(args.task, args.port, args.db), parser)
+    if args.peer_port is not None and not 1 <= args.peer_port <= 65535:
+        parser.error("peer-port must be between 1 and 65535")
+
+    run_cli(
+        run_workflow(
+            args.task, args.port, args.db, peer_port=args.peer_port, redis_url=args.redis_url
+        ),
+        parser,
+    )

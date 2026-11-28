@@ -78,7 +78,34 @@ uv run --locked agent.py history 'ke-hoach-<id>' --after-position 2 --limit 2
 
 Agent dùng `subscriptions/listen` của MCP `2026-07-28` để theo dõi resource của kênh. Server lưu tin vào SQLite rồi gửi `notifications/resources/updated` mang URI của kênh. Agent đọc phần lịch sử mới qua `read_messages`, từ vị trí cuối đã đọc.
 
-Agent đợi server xác nhận đăng ký trước khi đọc trang đầu. Nếu luồng thông báo kết thúc hoặc bị ngắt, agent đăng ký lại và đọc bù từ SQLite. Các agent tham gia một luồng cần đăng và nhận tin qua cùng tiến trình MCP server vì SDK phát thông báo trong tiến trình đó. [MCP Python SDK Subscriptions](https://py.sdk.modelcontextprotocol.io/client/subscriptions/)
+Agent đợi server xác nhận đăng ký trước khi đọc trang đầu. Nếu luồng thông báo kết thúc hoặc bị ngắt, agent đăng ký lại và đọc bù từ SQLite. Mặc định, mỗi tiến trình MCP tự phát thông báo tới các client đang kết nối với nó. [MCP Python SDK Subscriptions](https://py.sdk.modelcontextprotocol.io/client/subscriptions/)
+
+### Hai tiến trình MCP dùng chung thông báo
+
+Trong terminal thứ nhất, chạy Redis trên localhost:
+
+```sh
+docker run --rm -p 127.0.0.1:6379:6379 redis:7-alpine \
+  redis-server --save "" --appendonly no
+```
+
+Trong terminal thứ hai, chạy workflow:
+
+```sh
+uv run --locked workflow.py "Thiết kế CLI offline để ưu tiên công việc" \
+  --peer-port 8767 --redis-url redis://127.0.0.1:6379/0
+```
+
+Workflow khởi động hai tiến trình MCP. Writer và tester kết nối cổng `8766`, reviewer kết nối cổng `8767`. Hai server dùng cùng file SQLite và một Redis Stream. Sau khi lưu tin, server ghi URI kênh vào Redis. Mỗi server giữ cursor Redis riêng và chờ bằng `XREAD BLOCK 0`. Khi có sự kiện, nó phát thông báo MCP tới client đã đăng ký kênh đó. Redis chuyển URI và SQLite giữ nội dung tin. [Redis XREAD](https://redis.io/docs/latest/commands/xread/)
+
+Để khởi động hai server riêng bằng `server.py --http`, dùng hai giá trị `--port` khác nhau, cùng file `--db` và cùng `--redis-url`. Có thể đặt URL bằng biến môi trường `BUILD_MCP_REDIS_URL`. Các file SQLite khác nhau dùng các Redis Stream khác nhau. Stream giữ một lượng sự kiện gần đây và SQLite giữ lịch sử qua các lần chạy. Nếu Redis không xác nhận phát sự kiện sau khi SQLite đã ghi tin, tool trả lỗi kèm vị trí đã lưu.
+
+Để chạy cả các test giữa hai tiến trình MCP, dùng Redis đang chạy:
+
+```sh
+BUILD_MCP_TEST_REDIS_URL=redis://127.0.0.1:6379/0 \
+  uv run --locked python -m unittest discover -s tests -v
+```
 
 ## Kiến trúc
 

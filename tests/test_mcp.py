@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import socket
 import sys
 import unittest
@@ -17,6 +18,7 @@ from channel_resource import channel_uri
 from workflow import stop, wait_until_listening
 
 SERVER = Path(__file__).resolve().parents[1] / "server.py"
+TEST_REDIS_URL = os.getenv("BUILD_MCP_TEST_REDIS_URL")
 
 
 class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
@@ -32,13 +34,15 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
 
     @asynccontextmanager
-    async def http_server(self):
+    async def http_server(self, *, redis_url=None, db_path=None):
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
 
         process = await asyncio.create_subprocess_exec(
-            sys.executable, str(SERVER), "--db", str(self.db_path), "--http", "--port", str(port),
+            sys.executable, str(SERVER), "--db", str(db_path or self.db_path),
+            "--http", "--port", str(port),
+            env={**os.environ, "BUILD_MCP_REDIS_URL": redis_url or ""},
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
@@ -277,3 +281,57 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([call.args[2] for call in read_page.await_args_list], [0, 1])
             self.assertEqual(count, 2)
             self.assertEqual([message["text"] for message in recent], ["Brief", "During read"])
+
+    @unittest.skipUnless(TEST_REDIS_URL, "Set BUILD_MCP_TEST_REDIS_URL to run Redis integration tests")
+    async def test_redis_notifies_both_directions_across_server_processes(self):
+        uri = channel_uri("alpha")
+        async with (
+            self.http_server(redis_url=TEST_REDIS_URL) as first_url,
+            self.http_server(redis_url=TEST_REDIS_URL) as second_url,
+            Client(first_url) as first,
+            Client(second_url) as second,
+            first.listen(resource_subscriptions=[uri]) as first_events,
+            second.listen(resource_subscriptions=[uri]) as second_events,
+        ):
+            self.assertNotEqual(first_url, second_url)
+            async with asyncio.timeout(5):
+                self.assertEqual(
+                    await self.call(
+                        first, "post_message", channel="alpha", sender="writer", text="From A"
+                    ),
+                    1,
+                )
+                self.assertEqual(await anext(first_events), ResourceUpdated(uri=uri))
+                self.assertEqual(await anext(second_events), ResourceUpdated(uri=uri))
+                self.assertEqual(
+                    await self.call(second, "read_messages", channel="alpha"),
+                    [{"sender": "writer", "text": "From A"}],
+                )
+                self.assertEqual(
+                    await self.call(
+                        second, "post_message", channel="alpha", sender="reviewer", text="From B"
+                    ),
+                    2,
+                )
+                self.assertEqual(await anext(first_events), ResourceUpdated(uri=uri))
+                self.assertEqual(await anext(second_events), ResourceUpdated(uri=uri))
+                self.assertEqual(
+                    await self.call(first, "read_messages", channel="alpha", after=1),
+                    [{"sender": "reviewer", "text": "From B"}],
+                )
+
+    @unittest.skipUnless(TEST_REDIS_URL, "Set BUILD_MCP_TEST_REDIS_URL to run Redis integration tests")
+    async def test_redis_separates_different_sqlite_databases(self):
+        uri = channel_uri("alpha")
+        async with (
+            self.http_server(redis_url=TEST_REDIS_URL) as first_url,
+            self.http_server(redis_url=TEST_REDIS_URL, db_path=self.db_path.with_name("other.sqlite3")) as second_url,
+            Client(first_url) as first,
+            Client(second_url) as second,
+            second.listen(resource_subscriptions=[uri]) as events,
+        ):
+            await self.call(first, "post_message", channel="alpha", sender="writer", text="Private")
+            with self.assertRaises(TimeoutError):
+                async with asyncio.timeout(0.5):
+                    await anext(events)
+            self.assertEqual(await self.call(second, "read_messages", channel="alpha"), [])
