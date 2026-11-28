@@ -1,0 +1,7 @@
+[project]
+name = "build-mcp"
+version = "0.1.0"
+description = "Build MCP"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = ["mcp>=2.3,<3"]
